@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Sparkles, DollarSign, Calendar, Moon, Sun, ShieldAlert, Check, X } from 'lucide-react';
+import { DollarSign, Calendar, Moon, Sun, ShieldAlert, Check, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { toCents, fromCents, getTodayDateStr } from '../domain/finance';
+import { BrandLogo } from './BrandLogo';
 
 interface OnboardingModalProps {
   isOpen: boolean;
@@ -55,11 +56,9 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
     <div className="modal-overlay">
       <div className="modal-card" style={{ maxWidth: 500 }}>
         <div className="modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-            <div className="brand-logo-icon" style={{ width: 28, height: 28 }}>
-              <Sparkles size={16} />
-            </div>
-            <h2 className="modal-title">Boas-vindas ao FinanFlow</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <h2 className="modal-title">Boas-vindas ao</h2>
+            <BrandLogo height={24} />
           </div>
           <button
             type="button"

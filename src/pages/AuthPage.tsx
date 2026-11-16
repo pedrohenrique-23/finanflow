@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  TrendingUp,
   ShieldCheck,
   CreditCard,
   PieChart,
@@ -17,6 +16,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { BrandLogo } from '../components/BrandLogo';
 
 export const AuthPage: React.FC = () => {
   const { login, register, theme, toggleTheme, isSupabaseActive } = useApp();
@@ -82,11 +82,8 @@ export const AuthPage: React.FC = () => {
         {/* Left Side: Presentation & Features */}
         <div className="auth-presentation-side">
           <div>
-            <div className="brand-badge" style={{ marginBottom: '1.5rem' }}>
-              <div className="brand-logo-icon">
-                <TrendingUp size={20} />
-              </div>
-              <span style={{ fontSize: 'var(--text-xl)' }}>FinanFlow</span>
+            <div style={{ marginBottom: '1.5rem' }}>
+              <BrandLogo height={42} />
             </div>
 
             <h1 style={{ fontSize: 'var(--text-2xl)', fontWeight: 800, lineHeight: 1.25, marginBottom: '0.75rem' }}>

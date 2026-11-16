@@ -7,13 +7,13 @@ import {
   PieChart,
   Tag,
   Settings,
-  TrendingUp,
   LogOut,
   User,
   Edit3,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PWAInstallButton } from './PWAInstallButton';
+import { BrandLogo } from './BrandLogo';
 
 interface SidebarProps {
   activeTab: string;
@@ -54,10 +54,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside className="sidebar">
       <div className="sidebar-header">
         <div className="brand-badge">
-          <div className="brand-logo-icon">
-            <TrendingUp size={18} />
-          </div>
-          <span>FinanFlow</span>
+          <BrandLogo height={34} />
         </div>
       </div>
 

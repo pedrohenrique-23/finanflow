@@ -1,8 +1,9 @@
 import React from 'react';
-import { PlusCircle, Moon, Sun, User, TrendingUp, LogOut } from 'lucide-react';
+import { PlusCircle, Moon, Sun, User, LogOut } from 'lucide-react';
 import { MonthPicker } from './MonthPicker';
 import { useApp } from '../context/AppContext';
 import { PWAInstallButton } from './PWAInstallButton';
+import { BrandLogo } from './BrandLogo';
 
 interface HeaderProps {
   activeTab: string;
@@ -42,10 +43,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, onOpenNewTx, onOpenPr
       <div className="top-header-row-primary">
         <div className="header-brand-and-title">
           <div className="mobile-brand-tag" title="FinanFlow">
-            <div className="brand-logo-icon-sm">
-              <TrendingUp size={15} />
-            </div>
-            <span className="brand-name-sm">FinanFlow</span>
+            <BrandLogo height={22} />
           </div>
           <h1 className="page-title">{getPageTitle()}</h1>
         </div>
