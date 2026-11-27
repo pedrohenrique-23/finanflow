@@ -14,6 +14,7 @@ import {
   calculateBudgetStatus,
   isRecurrenceAlreadyConfirmed,
   addMonthsToYearMonth,
+  deriveInvoicesFromInstallments,
 } from './finance';
 import {
   CreditCard,
@@ -456,3 +457,84 @@ test('Orçamento por categoria calcula percentuais e status corretamente', () =>
   assert.equal(statusExceeded.percentage, 105);
   assert.equal(statusExceeded.status, 'exceeded');
 });
+
+test('deriveInvoicesFromInstallments agrupa 1 fatura por cartão/mês, ignora órfãs e casa pagamento por invoice_id', () => {
+  const cards: CreditCard[] = [
+    {
+      id: 'card-nubank',
+      user_id: 'u1',
+      name: 'Nubank',
+      limit_cents: 480000,
+      closing_day: 8,
+      due_day: 15,
+      color: '#8b5cf6',
+      is_archived: false,
+    },
+  ];
+
+  const installments: Installment[] = [
+    {
+      id: 'i1',
+      user_id: 'u1',
+      purchase_id: 'p1',
+      card_id: 'card-nubank',
+      installment_number: 1,
+      total_installments: 1,
+      amount_cents: 50000,
+      cycle_year_month: '2026-11',
+      due_date: '2026-11-15',
+      is_liquidated: true,
+    },
+    {
+      id: 'i2',
+      user_id: 'u1',
+      purchase_id: 'p2',
+      card_id: 'card-nubank',
+      installment_number: 1,
+      total_installments: 1,
+      amount_cents: 25000,
+      cycle_year_month: '2026-11',
+      due_date: '2026-11-15',
+      is_liquidated: true,
+    },
+    {
+      // Parcela órfã de cartão já removido/duplicado não deve gerar fatura fantasma
+      id: 'i-orphan',
+      user_id: 'u1',
+      purchase_id: 'p-orphan',
+      card_id: 'card-deleted',
+      installment_number: 1,
+      total_installments: 1,
+      amount_cents: 99900,
+      cycle_year_month: '2026-11',
+      due_date: '2026-11-15',
+      is_liquidated: false,
+    },
+  ];
+
+  // Pagamento efetuado em dezembro para fatura de novembro deve ser reconhecido via invoice_id
+  const payments: InvoicePayment[] = [
+    {
+      id: 'pay-1',
+      user_id: 'u1',
+      invoice_id: 'inv_card-nubank_2026-11',
+      card_id: 'card-nubank',
+      amount_cents: 75000,
+      payment_date: '2026-12-01',
+    },
+  ];
+
+  const derived = deriveInvoicesFromInstallments({
+    installments,
+    creditCards: cards,
+    invoicePayments: payments,
+    userId: 'u1',
+  });
+
+  assert.equal(derived.length, 1);
+  assert.equal(derived[0].id, 'inv_card-nubank_2026-11');
+  assert.equal(derived[0].total_amount_cents, 75000);
+  assert.equal(derived[0].paid_amount_cents, 75000);
+  assert.equal(derived[0].status, 'paid');
+});
+

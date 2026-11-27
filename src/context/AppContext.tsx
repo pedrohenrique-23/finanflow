@@ -16,6 +16,7 @@ import {
 import {
   addMonthsToYearMonth,
   calculateMonthlyMetrics,
+  deriveInvoicesFromInstallments,
   deriveTransactionStatus,
   formatCurrencyBRL,
   getTodayDateStr,
@@ -218,7 +219,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const reloadAllData = async (target: AuthUser | null = user) => {
     if (!target) return;
     const user = target;
-    const data = await DataRepository.loadAll(user.id);
+    const data = await DataRepository.loadAll(user.id, user.email);
 
     if (data.profile.onboarding_completed || localStorage.getItem(`finanflow_onboarding_completed_${user.id}`) === 'true') {
       setHasCompletedOnboarding(true);
@@ -286,44 +287,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Derive Invoice records from Installments
   const derivedInvoices = useMemo(() => {
-    // Group installments by card_id and cycle_year_month
-    const invoiceMap = new Map<string, Invoice>();
-
-    for (const inst of installments) {
-      const key = `${inst.card_id}_${inst.cycle_year_month}`;
-      const card = creditCards.find((c) => c.id === inst.card_id);
-      const existing = invoiceMap.get(key);
-
-      const paidPayments = invoicePayments.filter(
-        (p) => p.card_id === inst.card_id && p.payment_date.startsWith(inst.cycle_year_month)
-      );
-      const paidAmountCents = paidPayments.reduce((s, p) => s + p.amount_cents, 0);
-
-      if (!existing) {
-        const closingDate = `${inst.cycle_year_month}-${String(card?.closing_day || 20).padStart(2, '0')}`;
-        const dueDate = inst.due_date;
-        const total = inst.amount_cents;
-        const isPaid = paidAmountCents >= total && total > 0;
-
-        invoiceMap.set(key, {
-          id: `inv_${key}`,
-          user_id: user?.id || 'demo',
-          card_id: inst.card_id,
-          year_month: inst.cycle_year_month,
-          closing_date: closingDate,
-          due_date: dueDate,
-          total_amount_cents: total,
-          paid_amount_cents: paidAmountCents,
-          status: isPaid ? 'paid' : paidAmountCents > 0 ? 'partially_paid' : 'open',
-        });
-      } else {
-        existing.total_amount_cents += inst.amount_cents;
-        const isPaid = existing.paid_amount_cents >= existing.total_amount_cents && existing.total_amount_cents > 0;
-        existing.status = isPaid ? 'paid' : existing.paid_amount_cents > 0 ? 'partially_paid' : 'open';
-      }
-    }
-
-    return Array.from(invoiceMap.values());
+    return deriveInvoicesFromInstallments({
+      installments,
+      creditCards,
+      invoicePayments,
+      userId: user?.id || 'demo',
+    });
   }, [installments, creditCards, invoicePayments, user?.id]);
 
   // Compute metrics for the selected month
@@ -477,8 +446,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const startSession = async (u: AuthUser) => {
-    // Traz para o novo id os dados que este aparelho guardou antes da sincronização com o Supabase
-    adoptLegacyLocalData(u.id, u.email);
+    // Para usuários locais (demo), adota imediatamente; para usuários na nuvem (Supabase),
+    // DataRepository.loadAll decide se a conta na nuvem está vazia antes de migrar dados legados.
+    if (!isCloudUserId(u.id)) {
+      adoptLegacyLocalData(u.id, u.email);
+    }
     rememberAccount(u);
     setUser(u);
     await reloadAllData(u);
@@ -704,7 +676,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       paymentDate,
       notes,
       existingPayments: invoicePayments,
-      existingInvoices: invoices,
+      existingInvoices: derivedInvoices,
       existingInstallments: installments,
       existingTransactions: transactions,
     });

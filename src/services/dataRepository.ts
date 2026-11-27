@@ -13,6 +13,7 @@ import {
 } from '../domain/types';
 import { generateInstallments, toCents } from '../domain/finance';
 import { getSupabaseClient } from './supabase';
+import { hasRemoteCloudData } from './syncHelpers';
 
 const STORAGE_PREFIX = 'finanflow_data_';
 
@@ -478,8 +479,8 @@ function pickEntities(remote: Record<string, any[]>): Partial<AppDataState> {
  * Service to manage all persistent CRUD operations seamlessly
  */
 export const DataRepository = {
-  async loadAll(userId: string): Promise<AppDataState> {
-    const local = loadLocalState(userId);
+  async loadAll(userId: string, userEmail?: string): Promise<AppDataState> {
+    let local = loadLocalState(userId);
     if (!isCloudUserId(userId)) return local;
 
     const supabase = getSupabaseClient();
@@ -489,8 +490,6 @@ export const DataRepository = {
       const { data: sessionData } = await supabase.auth.getSession();
       if (sessionData.session?.user.id !== userId) return local;
 
-      // Primeiro acesso deste aparelho: envia tudo que existe só aqui
-      // (dados criados antes da sincronização) sem sobrescrever a nuvem.
       const firstMerge = localStorage.getItem(migratedKey(userId)) !== 'true';
 
       await flushPendingSync(userId);
@@ -511,28 +510,46 @@ export const DataRepository = {
       const remoteProfile = profRes.data ? fromRow<Partial<Profile>>(profRes.data as any) : null;
 
       if (firstMerge) {
-        let queued = false;
-        for (const e of ENTITY_NAMES) {
-          const remoteIds = new Set(remote[e].map((r) => r.id));
-          const missing = (local[e] as any[]).filter((item) => item?.id && !remoteIds.has(item.id));
-          if (missing.length > 0) {
-            enqueue(userId, e, missing.map((m) => m.id));
-            remote[e] = [...remote[e], ...missing];
+        const cloudAlreadyPopulated = hasRemoteCloudData({
+          remoteProfile,
+          remoteEntities: remote,
+        });
+
+        if (cloudAlreadyPopulated) {
+          // A nuvem já possui os dados canônicos desta conta: não enviar cache legado/local
+          // de outro dispositivo para evitar duplicação de cartões, compras e faturas.
+          localStorage.setItem(migratedKey(userId), 'true');
+        } else {
+          // Conta na nuvem ainda está vazia: adota dados locais legados (se houver) e envia uma única vez.
+          const emailForLegacy = userEmail || sessionData.session?.user.email;
+          if (emailForLegacy) {
+            adoptLegacyLocalData(userId, emailForLegacy);
+            local = loadLocalState(userId);
+          }
+
+          let queued = false;
+          for (const e of ENTITY_NAMES) {
+            const remoteIds = new Set(remote[e].map((r) => r.id));
+            const missing = (local[e] as any[]).filter((item) => item?.id && !remoteIds.has(item.id));
+            if (missing.length > 0) {
+              enqueue(userId, e, missing.map((m) => m.id));
+              remote[e] = [...remote[e], ...missing];
+              queued = true;
+            }
+          }
+          const localIsRicher =
+            !remoteProfile ||
+            (!remoteProfile.onboarding_completed && !remoteProfile.initial_balance_cents &&
+              (local.profile.onboarding_completed || local.profile.initial_balance_cents > 0));
+          if (localIsRicher) {
+            enqueue(userId, 'profile');
             queued = true;
           }
-        }
-        const localIsRicher =
-          !remoteProfile ||
-          (!remoteProfile.onboarding_completed && !remoteProfile.initial_balance_cents &&
-            (local.profile.onboarding_completed || local.profile.initial_balance_cents > 0));
-        if (localIsRicher) {
-          enqueue(userId, 'profile');
-          queued = true;
-        }
-        if (queued) await flushPendingSync(userId);
-        if (!hasPendingSync(userId)) localStorage.setItem(migratedKey(userId), 'true');
-        if (localIsRicher) {
-          return this._finish(userId, { ...local, ...pickEntities(remote) });
+          if (queued) await flushPendingSync(userId);
+          if (!hasPendingSync(userId)) localStorage.setItem(migratedKey(userId), 'true');
+          if (localIsRicher) {
+            return this._finish(userId, { ...local, ...pickEntities(remote) });
+          }
         }
       }
 
@@ -832,10 +849,12 @@ export const DataRepository = {
       status: isFullyPaid ? 'paid' : 'partially_paid',
     };
 
-    // Update invoices list
-    const updatedInvoices = existingInvoices.map((inv) =>
-      inv.id === invoice.id ? updatedInvoice : inv
-    );
+    // Update or insert invoice record
+    const existingInvoiceIdx = existingInvoices.findIndex((inv) => inv.id === invoice.id);
+    const updatedInvoices =
+      existingInvoiceIdx >= 0
+        ? existingInvoices.map((inv) => (inv.id === invoice.id ? updatedInvoice : inv))
+        : [...existingInvoices, updatedInvoice];
 
     // Liquidate installments if fully paid
     let updatedInstallments = existingInstallments;

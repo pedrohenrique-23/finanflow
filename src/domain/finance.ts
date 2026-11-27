@@ -467,3 +467,64 @@ export function isRecurrenceAlreadyConfirmed(
     (occ) => occ.rule_id === ruleId && occ.year_month === yearMonth && occ.status === 'confirmed'
   );
 }
+
+/**
+ * Derives exactly one Invoice per (card_id, cycle_year_month) from installments,
+ * ignoring orphaned installments whose card does not exist when cards are loaded,
+ * and matching payments by invoice_id first (with cycle-date fallback for legacy payments).
+ */
+export function deriveInvoicesFromInstallments(params: {
+  installments: Installment[];
+  creditCards: CreditCard[];
+  invoicePayments: InvoicePayment[];
+  userId: string;
+}): Invoice[] {
+  const { installments, creditCards, invoicePayments, userId } = params;
+  const cardById = new Map<string, CreditCard>(creditCards.map((c) => [c.id, c]));
+  const hasLoadedCards = creditCards.length > 0;
+  const invoiceMap = new Map<string, Invoice>();
+
+  for (const inst of installments) {
+    const card = cardById.get(inst.card_id);
+    if (hasLoadedCards && !card) {
+      // Skip orphaned installments belonging to deleted/removed cards
+      continue;
+    }
+
+    const key = `${inst.card_id}_${inst.cycle_year_month}`;
+    const existing = invoiceMap.get(key);
+
+    if (!existing) {
+      const invoiceId = `inv_${key}`;
+      const paidPayments = invoicePayments.filter(
+        (p) =>
+          p.invoice_id === invoiceId ||
+          (!p.invoice_id && p.card_id === inst.card_id && p.payment_date.startsWith(inst.cycle_year_month))
+      );
+      const paidAmountCents = paidPayments.reduce((s, p) => s + p.amount_cents, 0);
+      const closingDate = calculateDueDateForCycle(inst.cycle_year_month, card?.closing_day || 20);
+      const dueDate = inst.due_date;
+      const total = inst.amount_cents;
+      const isPaid = paidAmountCents >= total && total > 0;
+
+      invoiceMap.set(key, {
+        id: invoiceId,
+        user_id: userId,
+        card_id: inst.card_id,
+        year_month: inst.cycle_year_month,
+        closing_date: closingDate,
+        due_date: dueDate,
+        total_amount_cents: total,
+        paid_amount_cents: paidAmountCents,
+        status: isPaid ? 'paid' : paidAmountCents > 0 ? 'partially_paid' : 'open',
+      });
+    } else {
+      existing.total_amount_cents += inst.amount_cents;
+      const isPaid = existing.paid_amount_cents >= existing.total_amount_cents && existing.total_amount_cents > 0;
+      existing.status = isPaid ? 'paid' : existing.paid_amount_cents > 0 ? 'partially_paid' : 'open';
+    }
+  }
+
+  return Array.from(invoiceMap.values());
+}
+

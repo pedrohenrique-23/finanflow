@@ -101,7 +101,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
     return transactions
       .filter((tx) => {
         // Exclude internal invoice payment mirror transactions to prevent duplicate entry
-        if (tx.is_invoice_payment) return false;
+        if (tx.is_invoice_payment || tx.category_id === 'cat_invoice_payment') return false;
         const d = tx.date || tx.due_date;
         return d && d.startsWith(selectedYearMonth);
       })
