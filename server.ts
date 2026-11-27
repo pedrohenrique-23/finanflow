@@ -74,6 +74,17 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
+function isServiceRoleJwt(token: string): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+    return payload?.role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
 // Supabase Configuration Endpoints (Multi-device shared config)
 app.get('/api/supabase-config', (_req: Request, res: Response) => {
   res.json({
@@ -83,13 +94,33 @@ app.get('/api/supabase-config', (_req: Request, res: Response) => {
 });
 
 app.post('/api/supabase-config', (req: Request, res: Response) => {
-  const { url, anonKey } = req.body;
+  const rawUrl = String(req.body?.url || '').trim();
+  const rawAnonKey = String(req.body?.anonKey || '').trim();
+
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return res.status(400).json({ success: false, error: 'URL do projeto Supabase inválida.' });
+      }
+    } catch {
+      return res.status(400).json({ success: false, error: 'URL do projeto Supabase inválida.' });
+    }
+  }
+
+  if (rawAnonKey && isServiceRoleJwt(rawAnonKey)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Não utilize a chave service_role. Informe apenas a chave pública anon.',
+    });
+  }
+
   db.supabaseConfig = {
-    url: String(url || '').trim(),
-    anonKey: String(anonKey || '').trim(),
+    url: rawUrl,
+    anonKey: rawAnonKey,
   };
   saveDatabase(db);
-  res.json({
+  return res.json({
     success: true,
     message: 'Configuração do Supabase salva no servidor e compartilhada entre dispositivos.',
   });

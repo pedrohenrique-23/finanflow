@@ -10,6 +10,7 @@ import {
   LogOut,
   User,
   Edit3,
+  TrendingUp,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -39,6 +40,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'transactions', label: 'Receitas e Despesas', icon: ArrowLeftRight },
     { id: 'cards', label: 'Cartões & Faturas', icon: CreditCard },
+    { id: 'investments', label: 'Investimentos', icon: TrendingUp },
     {
       id: 'recurring',
       label: 'Recorrências',

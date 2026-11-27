@@ -1,5 +1,5 @@
 import React from 'react';
-import { PlusCircle, Moon, Sun, User, LogOut } from 'lucide-react';
+import { PlusCircle, Moon, Sun, LogOut } from 'lucide-react';
 import { MonthPicker } from './MonthPicker';
 import { useApp } from '../context/AppContext';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -23,6 +23,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, onOpenNewTx, onOpenPr
         return 'Receitas e Despesas';
       case 'cards':
         return 'Cartões & Faturas';
+      case 'investments':
+        return 'Investimentos';
       case 'recurring':
         return 'Recorrências';
       case 'budgets':
@@ -31,12 +33,14 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, onOpenNewTx, onOpenPr
         return 'Categorias';
       case 'settings':
         return 'Configurações';
+      case 'database':
+        return 'Banco de Dados';
       default:
         return 'FinanFlow';
     }
   };
 
-  const showMonthPicker = ['dashboard', 'transactions', 'cards', 'recurring', 'budgets'].includes(activeTab);
+  const showMonthPicker = ['dashboard', 'transactions', 'cards', 'investments', 'recurring', 'budgets'].includes(activeTab);
 
   return (
     <header className="top-header">

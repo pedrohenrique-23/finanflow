@@ -19,7 +19,8 @@ import { useApp } from '../context/AppContext';
 import { BrandLogo } from '../components/BrandLogo';
 
 export const AuthPage: React.FC = () => {
-  const { login, register, theme, toggleTheme, isSupabaseActive } = useApp();
+  const { login, register, theme, toggleTheme, isSupabaseActive, sessionExpiredMessage, clearSessionExpiredMessage } =
+    useApp();
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [name, setName] = useState('');
@@ -32,6 +33,7 @@ export const AuthPage: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    clearSessionExpiredMessage();
     setLoading(true);
 
     try {
@@ -161,7 +163,11 @@ export const AuthPage: React.FC = () => {
           <div style={{ display: 'flex', borderRadius: 'var(--radius-md)', background: 'var(--bg-surface-elevated)', padding: '0.25rem', marginBottom: '1.5rem' }}>
             <button
               type="button"
-              onClick={() => { setMode('login'); setErrorMsg(''); }}
+              onClick={() => {
+                setMode('login');
+                setErrorMsg('');
+                clearSessionExpiredMessage();
+              }}
               style={{
                 flex: 1,
                 padding: '0.6rem',
@@ -176,7 +182,11 @@ export const AuthPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => { setMode('register'); setErrorMsg(''); }}
+              onClick={() => {
+                setMode('register');
+                setErrorMsg('');
+                clearSessionExpiredMessage();
+              }}
               style={{
                 flex: 1,
                 padding: '0.6rem',
@@ -201,6 +211,12 @@ export const AuthPage: React.FC = () => {
                 : 'Leva menos de 30 segundos e seus dados ficam protegidos'}
             </p>
           </div>
+
+          {sessionExpiredMessage && !errorMsg && (
+            <div className="alert-banner warning" style={{ padding: '0.75rem 1rem', marginBottom: '1.25rem' }}>
+              {sessionExpiredMessage}
+            </div>
+          )}
 
           {errorMsg && (
             <div className="alert-banner danger" style={{ padding: '0.75rem 1rem', marginBottom: '1.25rem' }}>

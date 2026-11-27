@@ -46,7 +46,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onOpenNewTx, onNav
     installments,
     invoices,
     budgets,
+    investments,
   } = useApp();
+
+  const totalInvestedCurrentCents = useMemo(
+    () =>
+      investments
+        .filter((inv) => !inv.is_archived)
+        .reduce((acc, inv) => acc + inv.current_value_cents, 0),
+    [investments]
+  );
 
   // Filter transactions for this month
   const monthTransactions = useMemo(() => {
@@ -255,6 +264,27 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onOpenNewTx, onNav
             </div>
           </div>
         </div>
+        <div
+          className="card"
+          onClick={() => onNavigateTab('investments')}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') onNavigateTab('investments');
+          }}
+          style={{ display: 'flex', alignItems: 'center', gap: '1rem', cursor: 'pointer' }}
+          title="Abrir carteira de investimentos"
+        >
+          <div className="metric-icon-wrap" style={{ backgroundColor: 'var(--color-income-bg)', color: 'var(--color-income)' }}>
+            <TrendingUp size={20} />
+          </div>
+          <div>
+            <div className="metric-title">Patrimônio Investido</div>
+            <div style={{ fontSize: 'var(--text-lg)', fontWeight: 700, color: 'var(--color-income)', fontVariantNumeric: 'tabular-nums' }}>
+              {formatCurrencyBRL(totalInvestedCurrentCents)}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Quick Actions Shortcuts Bar */}
@@ -269,6 +299,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onOpenNewTx, onNav
         <button onClick={() => onNavigateTab('cards')} className="btn btn-secondary btn-sm">
           <CreditCard size={15} style={{ color: 'var(--color-info)' }} />
           <span>Lançar Compra no Cartão</span>
+        </button>
+        <button onClick={() => onNavigateTab('investments')} className="btn btn-secondary btn-sm">
+          <TrendingUp size={15} style={{ color: 'var(--color-income)' }} />
+          <span>Gerenciar Investimentos</span>
         </button>
         <button onClick={() => onNavigateTab('recurring')} className="btn btn-secondary btn-sm">
           <Calendar size={15} style={{ color: 'var(--color-warning)' }} />

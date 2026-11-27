@@ -35,7 +35,19 @@ export function getSupabaseCredentials() {
   };
 }
 
-export function saveSupabaseCredentials(url: string, anonKey: string) {
+export async function saveSupabaseCredentials(
+  url: string,
+  anonKey: string
+): Promise<{ savedLocally: boolean; syncedToServer: boolean; message: string }> {
+  let accessToken: string | undefined;
+  try {
+    const currentClient = supabaseInstance || getSupabaseClient();
+    if (currentClient) {
+      const { data } = await currentClient.auth.getSession();
+      accessToken = data.session?.access_token;
+    }
+  } catch {}
+
   customUrl = url.trim();
   customKey = anonKey.trim();
   if (customUrl) {
@@ -50,14 +62,53 @@ export function saveSupabaseCredentials(url: string, anonKey: string) {
   }
   supabaseInstance = null; // force re-instantiation
 
+  if (!accessToken && customUrl && customKey && !customUrl.includes('your-project')) {
+    try {
+      const nextClient = getSupabaseClient();
+      if (nextClient) {
+        const { data } = await nextClient.auth.getSession();
+        accessToken = data.session?.access_token;
+      }
+    } catch {}
+  }
+
   // Synchronize with server so mobile and desktop share the exact same Supabase connection
   try {
-    fetch('/api/supabase-config', {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+
+    const res = await fetch('/api/supabase-config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ url: customUrl, anonKey: customKey }),
-    }).catch(() => {});
-  } catch {}
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        savedLocally: true,
+        syncedToServer: false,
+        message:
+          payload?.error ||
+          'Credenciais salvas localmente, mas não foi possível sincronizar no servidor.',
+      };
+    }
+
+    return {
+      savedLocally: true,
+      syncedToServer: true,
+      message:
+        payload?.message ||
+        'Credenciais salvas e sincronizadas no servidor com sucesso.',
+    };
+  } catch {
+    return {
+      savedLocally: true,
+      syncedToServer: false,
+      message: 'Credenciais salvas localmente neste navegador.',
+    };
+  }
 }
 
 export function getSupabaseClient(): SupabaseClient | null {
@@ -69,6 +120,7 @@ export function getSupabaseClient(): SupabaseClient | null {
   try {
     supabaseInstance = createClient(url, anonKey, {
       auth: {
+        storage: typeof window !== 'undefined' ? window.sessionStorage : undefined,
         persistSession: true,
         autoRefreshToken: true,
       },

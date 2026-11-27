@@ -171,3 +171,49 @@ export interface DashboardMetrics {
   invoicePaymentsCents: number;
   previousMonthExpenseCents: number;
 }
+
+export type InvestmentCategory =
+  | 'renda_fixa'
+  | 'acoes'
+  | 'fiis'
+  | 'fundos'
+  | 'cripto'
+  | 'outros';
+
+export type InvestmentLiquidity = 'diaria' | 'd_plus' | 'no_vencimento';
+
+export interface Investment {
+  id: string;
+  user_id: string;
+  name: string;
+  ticker?: string;
+  category: InvestmentCategory;
+  institution?: string;
+  quantity?: number;
+  invested_amount_cents: number;
+  current_value_cents: number;
+  yield_rate_label?: string;
+  maturity_date?: string; // YYYY-MM-DD
+  liquidity?: InvestmentLiquidity;
+  notes?: string;
+  is_archived: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type InvestmentMovementType = 'aporte' | 'resgate' | 'rendimento' | 'ajuste';
+
+export interface InvestmentMovement {
+  id: string;
+  user_id: string;
+  investment_id: string;
+  type: InvestmentMovementType;
+  amount_cents: number;
+  date: string; // YYYY-MM-DD
+  quantity_delta?: number;
+  reinvested?: boolean;
+  notes?: string;
+  linked_transaction_id?: string;
+  created_at?: string;
+}
+

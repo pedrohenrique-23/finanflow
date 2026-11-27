@@ -1,17 +1,13 @@
 import React, { useState } from 'react';
 import {
-  Settings,
-  Database,
   Moon,
   Sun,
   ShieldCheck,
   CheckCircle2,
-  Copy,
   Clock,
   DollarSign,
   AlertCircle,
   Sparkles,
-  Download,
   User,
   Lock,
   Mail,
@@ -21,22 +17,10 @@ import {
   LogOut,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import {
-  getSupabaseCredentials,
-  saveSupabaseCredentials,
-  testSupabaseConnection,
-} from '../services/supabase';
-import { formatCurrencyBRL, fromCents, toCents } from '../domain/finance';
-import sqlSchemaCode from '../../supabase/migrations/20261112_cloud_sync_schema.sql?raw';
+import { fromCents, toCents } from '../domain/finance';
 
 export const SettingsPage: React.FC = () => {
   const { profile, updateProfile, theme, toggleTheme, user, updateUserCredentials, logout } = useApp();
-
-  const creds = getSupabaseCredentials();
-  const [supabaseUrl, setSupabaseUrl] = useState(creds.url);
-  const [supabaseAnonKey, setSupabaseAnonKey] = useState(creds.anonKey);
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
-  const [isTesting, setIsTesting] = useState(false);
 
   // User profile & security edit state
   const [profileName, setProfileName] = useState(profile.display_name || user?.displayName || '');
@@ -101,10 +85,6 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  // SQL Script display modal
-  const [showSqlModal, setShowSqlModal] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
-
   const handleSaveBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     const val = parseFloat(initialBalanceStr.replace(',', '.'));
@@ -117,33 +97,6 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleSaveSupabaseConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    saveSupabaseCredentials(supabaseUrl, supabaseAnonKey);
-    setTestResult({
-      success: true,
-      message: 'Credenciais salvas com sucesso no navegador.',
-    });
-  };
-
-  const handleTestConnection = async () => {
-    setIsTesting(true);
-    setTestResult(null);
-    try {
-      const res = await testSupabaseConnection();
-      setTestResult(res);
-    } finally {
-      setIsTesting(false);
-    }
-  };
-
-
-  const handleCopySql = () => {
-    navigator.clipboard.writeText(sqlSchemaCode);
-    setCopiedSql(true);
-    setTimeout(() => setCopiedSql(false), 3000);
-  };
-
   return (
     <div className="settings-page" style={{ maxWidth: 860, margin: '0 auto' }}>
       <div style={{ marginBottom: '1.5rem' }}>
@@ -151,7 +104,7 @@ export const SettingsPage: React.FC = () => {
           Configurações e Parâmetros Financeiros
         </h2>
         <p style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
-          Gerencie o saldo de abertura, banco de dados Supabase e preferências de exibição
+          Gerencie seu perfil, saldo de abertura e preferências de exibição
         </p>
       </div>
 
@@ -435,143 +388,6 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       </div>
-
-      {/* 3. Conexão com Supabase (PostgreSQL & RLS) */}
-      <div className="card" style={{ marginBottom: '1.5rem' }}>
-        <div className="card-header">
-          <div>
-            <h3 className="card-title">
-              <Database size={18} style={{ color: 'var(--color-info)' }} />
-              <span>Banco de Dados Supabase (PostgreSQL)</span>
-            </h3>
-            <span className="card-subtitle">
-              Persistência relacional em nuvem com Row Level Security (RLS)
-            </span>
-          </div>
-
-          <button onClick={() => setShowSqlModal(true)} className="btn btn-secondary btn-sm">
-            <Download size={14} />
-            <span>Ver Schema SQL</span>
-          </button>
-        </div>
-
-        <div style={{ padding: '0.85rem', backgroundColor: 'var(--bg-surface-elevated)', borderRadius: 'var(--radius-md)', fontSize: 'var(--text-xs)', color: 'var(--text-secondary)', marginBottom: '1.25rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--color-income)', marginBottom: '0.4rem' }}>
-            <CheckCircle2 size={16} />
-            <span>
-              <strong>Banco de Dados FinanFlow Ativo:</strong> Suas movimentações, despesas e cartões estão sendo sincronizados no servidor para acesso mútuo entre computador e celular.
-            </span>
-          </div>
-          {creds.isConfigured ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--color-income)' }}>
-              <CheckCircle2 size={16} />
-              <span>
-                <strong>Supabase Configurado:</strong> As credenciais do projeto externo estão ativas.
-              </span>
-            </div>
-          ) : (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
-              <Database size={16} />
-              <span>
-                <strong>Supabase Externo (Opcional):</strong> Caso deseje replicar os dados para seu próprio banco Supabase PostgreSQL em tempo real, informe suas chaves abaixo.
-              </span>
-            </div>
-          )}
-        </div>
-
-        <form onSubmit={handleSaveSupabaseConfig}>
-          <div className="form-group">
-            <label className="form-label" htmlFor="sp-url">Project URL</label>
-            <input
-              id="sp-url"
-              type="text"
-              className="form-input"
-              placeholder="https://xyzcompany.supabase.co"
-              value={supabaseUrl}
-              onChange={(e) => setSupabaseUrl(e.target.value)}
-            />
-          </div>
-
-          <div className="form-group">
-            <label className="form-label" htmlFor="sp-key">Project Anon Key (Pública)</label>
-            <input
-              id="sp-key"
-              type="password"
-              className="form-input"
-              placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-              value={supabaseAnonKey}
-              onChange={(e) => setSupabaseAnonKey(e.target.value)}
-            />
-            <span className="form-hint">
-              Nunca utilize a service_role key. Apenas a anon public key protegida por RLS.
-            </span>
-          </div>
-
-          <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem', flexWrap: 'wrap' }}>
-            <button type="submit" className="btn btn-primary">
-              Salvar Credenciais
-            </button>
-            <button
-              type="button"
-              onClick={handleTestConnection}
-              className="btn btn-secondary"
-              disabled={isTesting}
-            >
-              {isTesting ? 'Testando...' : 'Testar Conexão'}
-            </button>
-          </div>
-
-          {testResult && (
-            <div
-              className={`alert-banner ${testResult.success ? 'info' : 'danger'}`}
-              style={{ marginTop: '1rem' }}
-            >
-              {testResult.success ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
-              <span>{testResult.message}</span>
-            </div>
-          )}
-        </form>
-      </div>
-
-      {/* SQL Script View Modal */}
-      {showSqlModal && (
-        <div className="modal-overlay" onClick={() => setShowSqlModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 640 }}>
-            <div className="modal-header">
-              <h3 className="modal-title">Script de Migração SQL (PostgreSQL / Supabase)</h3>
-            </div>
-            <div className="modal-body">
-              <p style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
-                Copie o script abaixo e execute no <strong>SQL Editor</strong> do seu painel Supabase
-                para criar todas as 11 tabelas, índices e políticas de Row Level Security (RLS):
-              </p>
-              <pre
-                style={{
-                  padding: '1rem',
-                  backgroundColor: '#050505',
-                  borderRadius: 'var(--radius-md)',
-                  color: '#4ade80',
-                  fontSize: '0.75rem',
-                  maxHeight: 260,
-                  overflowY: 'auto',
-                  fontFamily: 'monospace',
-                }}
-              >
-                {sqlSchemaCode}
-              </pre>
-            </div>
-            <div className="modal-footer">
-              <button className="btn btn-secondary" onClick={() => setShowSqlModal(false)}>
-                Fechar
-              </button>
-              <button className="btn btn-primary" onClick={handleCopySql}>
-                <Copy size={16} />
-                <span>{copiedSql ? 'Copiado para Área de Transferência!' : 'Copiar SQL Completo'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

@@ -3,7 +3,7 @@
  * Componente Principal da Aplicação
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
@@ -11,10 +11,12 @@ import { MobileNav } from './components/MobileNav';
 import { DashboardPage } from './pages/DashboardPage';
 import { TransactionsPage } from './pages/TransactionsPage';
 import { CardsPage } from './pages/CardsPage';
+import { InvestmentsPage } from './pages/InvestmentsPage';
 import { RecurringPage } from './pages/RecurringPage';
 import { BudgetsPage } from './pages/BudgetsPage';
 import { CategoriesPage } from './pages/CategoriesPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { DatabaseConfigPage } from './pages/DatabaseConfigPage';
 import { TransactionModal } from './components/TransactionModal';
 import { OnboardingModal } from './components/OnboardingModal';
 import { ProfileEditModal } from './components/ProfileEditModal';
@@ -22,9 +24,19 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { AuthPage } from './pages/AuthPage';
 import { Transaction } from './domain/types';
 
+const DATABASE_ROUTE_PATH = '/banco-dados';
+
+function isDatabaseRoutePath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, '') === DATABASE_ROUTE_PATH;
+}
+
 function MainApp() {
   const { user, isOnboarded } = useApp();
-  const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const [activeTab, setActiveTab] = useState<string>(() =>
+    typeof window !== 'undefined' && isDatabaseRoutePath(window.location.pathname)
+      ? 'database'
+      : 'dashboard'
+  );
 
   // Modals state
   const [isTxModalOpen, setIsTxModalOpen] = useState(false);
@@ -32,8 +44,39 @@ function MainApp() {
   const [isProfileEditModalOpen, setIsProfileEditModalOpen] = useState(false);
   const [isOnboardingDismissed, setIsOnboardingDismissed] = useState(false);
 
-  // If user is logged out or not authenticated, protect all private financial data!
+  useEffect(() => {
+    const handlePopState = () => {
+      if (isDatabaseRoutePath(window.location.pathname)) {
+        setActiveTab('database');
+      } else {
+        setActiveTab((prev) => (prev === 'database' ? 'dashboard' : prev));
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const handleNavigateTab = (tab: string) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined' && tab !== 'database' && isDatabaseRoutePath(window.location.pathname)) {
+      window.history.pushState({}, '', '/');
+    }
+  };
+
+  // Allow direct access to /banco-dados via URL even before login, or render AuthPage for standard routes
   if (!user) {
+    if (typeof window !== 'undefined' && isDatabaseRoutePath(window.location.pathname)) {
+      return (
+        <div className="page-body" style={{ minHeight: '100vh', paddingTop: '2.5rem' }}>
+          <DatabaseConfigPage
+            onBack={() => {
+              window.history.pushState({}, '', '/');
+              setActiveTab('dashboard');
+            }}
+          />
+        </div>
+      );
+    }
     return <AuthPage />;
   }
 
@@ -51,11 +94,13 @@ function MainApp() {
   const renderCurrentPage = () => {
     switch (activeTab) {
       case 'dashboard':
-        return <DashboardPage onOpenNewTx={handleOpenNewTx} onNavigateTab={setActiveTab} />;
+        return <DashboardPage onOpenNewTx={handleOpenNewTx} onNavigateTab={handleNavigateTab} />;
       case 'transactions':
-        return <TransactionsPage onOpenNewTx={handleOpenNewTx} onEditTx={handleEditTx} onNavigateTab={setActiveTab} />;
+        return <TransactionsPage onOpenNewTx={handleOpenNewTx} onEditTx={handleEditTx} onNavigateTab={handleNavigateTab} />;
       case 'cards':
-        return <CardsPage onNavigateTab={setActiveTab} />;
+        return <CardsPage onNavigateTab={handleNavigateTab} />;
+      case 'investments':
+        return <InvestmentsPage />;
       case 'recurring':
         return <RecurringPage />;
       case 'budgets':
@@ -64,8 +109,10 @@ function MainApp() {
         return <CategoriesPage />;
       case 'settings':
         return <SettingsPage />;
+      case 'database':
+        return <DatabaseConfigPage onBack={() => handleNavigateTab('dashboard')} />;
       default:
-        return <DashboardPage onOpenNewTx={handleOpenNewTx} onNavigateTab={setActiveTab} />;
+        return <DashboardPage onOpenNewTx={handleOpenNewTx} onNavigateTab={handleNavigateTab} />;
     }
   };
 
@@ -74,7 +121,7 @@ function MainApp() {
       {/* Desktop Sidebar */}
       <Sidebar
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={handleNavigateTab}
         onOpenProfileEdit={() => setIsProfileEditModalOpen(true)}
       />
 
@@ -92,7 +139,7 @@ function MainApp() {
       </main>
 
       {/* Mobile Bottom Thumb Navigation */}
-      <MobileNav activeTab={activeTab} setActiveTab={setActiveTab} />
+      <MobileNav activeTab={activeTab} setActiveTab={handleNavigateTab} />
 
       {/* Modals & Dialogs */}
       <TransactionModal

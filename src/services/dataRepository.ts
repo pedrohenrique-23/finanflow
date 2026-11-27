@@ -3,6 +3,8 @@ import {
   CreditCard,
   CreditCardPurchase,
   Installment,
+  Investment,
+  InvestmentMovement,
   Invoice,
   InvoicePayment,
   MonthlyBudget,
@@ -50,6 +52,8 @@ export interface AppDataState {
   recurringRules: RecurringRule[];
   recurringOccurrences: RecurringOccurrence[];
   budgets: MonthlyBudget[];
+  investments: Investment[];
+  investmentMovements: InvestmentMovement[];
 }
 
 function getLocalKey(userId: string, entity: string): string {
@@ -125,6 +129,8 @@ export function loadLocalState(userId: string): AppDataState {
     recurringRules: load<RecurringRule[]>('recurringRules', []),
     recurringOccurrences: load<RecurringOccurrence[]>('recurringOccurrences', []),
     budgets: load<MonthlyBudget[]>('budgets', []),
+    investments: load<Investment[]>('investments', []),
+    investmentMovements: load<InvestmentMovement[]>('investmentMovements', []),
   };
 }
 
@@ -147,7 +153,9 @@ type EntityName =
   | 'transactions'
   | 'recurringRules'
   | 'recurringOccurrences'
-  | 'budgets';
+  | 'budgets'
+  | 'investments'
+  | 'investmentMovements';
 
 const ENTITY_TABLES: Record<EntityName, { table: string; columns: string[] }> = {
   categories: {
@@ -208,9 +216,38 @@ const ENTITY_TABLES: Record<EntityName, { table: string; columns: string[] }> = 
     table: 'monthly_budgets',
     columns: ['id', 'year_month', 'category_id', 'limit_cents', 'created_at'],
   },
+  investments: {
+    table: 'investments',
+    columns: [
+      'id', 'name', 'ticker', 'category', 'institution', 'quantity',
+      'invested_amount_cents', 'current_value_cents', 'yield_rate_label',
+      'maturity_date', 'liquidity', 'notes', 'is_archived', 'created_at',
+    ],
+  },
+  investmentMovements: {
+    table: 'investment_movements',
+    columns: [
+      'id', 'investment_id', 'type', 'amount_cents', 'date',
+      'quantity_delta', 'reinvested', 'notes', 'linked_transaction_id', 'created_at',
+    ],
+  },
 };
 
 const ENTITY_NAMES = Object.keys(ENTITY_TABLES) as EntityName[];
+const OPTIONAL_CLOUD_ENTITIES = new Set<EntityName>(['investments', 'investmentMovements']);
+
+function isMissingTableError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: string; message?: string };
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache')
+  );
+}
 
 const PROFILE_COLUMNS = [
   'display_name', 'initial_balance_cents', 'start_date', 'theme', 'timezone', 'currency', 'onboarding_completed',
@@ -382,7 +419,14 @@ async function doFlush(userId: string): Promise<boolean> {
         writeQueue(userId, q);
       }
     } catch (err) {
-      console.warn(`[Sync] Falha ao enviar ${entity}:`, err);
+      if (OPTIONAL_CLOUD_ENTITIES.has(entity) && isMissingTableError(err)) {
+        // Tabela opcional ainda não criada no Supabase externo: mantém dados no cache local sem travar o sync.
+        const q = readQueue(userId);
+        delete q.entities[entity];
+        writeQueue(userId, q);
+      } else {
+        console.warn(`[Sync] Falha ao enviar ${entity}:`, err);
+      }
     }
   }
 
@@ -499,14 +543,24 @@ export const DataRepository = {
         supabase.from('profiles').select('*').eq('user_id', userId).maybeSingle(),
         ...tables.map((t) => supabase.from(t).select('*').eq('user_id', userId)),
       ]);
-      const failed = results.find((r) => r.error);
-      if (failed?.error) throw failed.error;
-
       const [profRes, ...entityRes] = results;
+      if (profRes.error) throw profRes.error;
+
       const remote: Record<string, any[]> = {};
-      ENTITY_NAMES.forEach((e, i) => {
-        remote[e] = ((entityRes[i].data as any[]) || []).map((r) => fromRow(r));
-      });
+      const missingOptionalEntities = new Set<EntityName>();
+      for (let i = 0; i < ENTITY_NAMES.length; i += 1) {
+        const entityName = ENTITY_NAMES[i];
+        const res = entityRes[i];
+        if (res.error) {
+          if (OPTIONAL_CLOUD_ENTITIES.has(entityName) && isMissingTableError(res.error)) {
+            missingOptionalEntities.add(entityName);
+            remote[entityName] = local[entityName] as any[];
+            continue;
+          }
+          throw res.error;
+        }
+        remote[entityName] = ((res.data as any[]) || []).map((r) => fromRow(r));
+      }
       const remoteProfile = profRes.data ? fromRow<Partial<Profile>>(profRes.data as any) : null;
 
       if (firstMerge) {
@@ -529,6 +583,7 @@ export const DataRepository = {
 
           let queued = false;
           for (const e of ENTITY_NAMES) {
+            if (missingOptionalEntities.has(e)) continue;
             const remoteIds = new Set(remote[e].map((r) => r.id));
             const missing = (local[e] as any[]).filter((item) => item?.id && !remoteIds.has(item.id));
             if (missing.length > 0) {
@@ -898,5 +953,56 @@ export const DataRepository = {
       installments: updatedInstallments,
       transactions: updatedTransactions,
     };
+  },
+
+  async saveInvestment(
+    userId: string,
+    investment: Investment,
+    allInvestments: Investment[]
+  ): Promise<Investment[]> {
+    const idx = allInvestments.findIndex((i) => i.id === investment.id);
+    const updated =
+      idx >= 0
+        ? allInvestments.map((i) => (i.id === investment.id ? investment : i))
+        : [investment, ...allInvestments];
+    saveLocalEntity(userId, 'investments', updated);
+    return updated;
+  },
+
+  async deleteInvestment(
+    userId: string,
+    investmentId: string,
+    allInvestments: Investment[],
+    allMovements: InvestmentMovement[]
+  ): Promise<{ investments: Investment[]; movements: InvestmentMovement[] }> {
+    const updatedInvestments = allInvestments.filter((i) => i.id !== investmentId);
+    const updatedMovements = allMovements.filter((m) => m.investment_id !== investmentId);
+    saveLocalEntity(userId, 'investments', updatedInvestments);
+    saveLocalEntity(userId, 'investmentMovements', updatedMovements);
+    return { investments: updatedInvestments, movements: updatedMovements };
+  },
+
+  async saveInvestmentMovement(
+    userId: string,
+    movement: InvestmentMovement,
+    allMovements: InvestmentMovement[]
+  ): Promise<InvestmentMovement[]> {
+    const idx = allMovements.findIndex((m) => m.id === movement.id);
+    const updated =
+      idx >= 0
+        ? allMovements.map((m) => (m.id === movement.id ? movement : m))
+        : [movement, ...allMovements];
+    saveLocalEntity(userId, 'investmentMovements', updated);
+    return updated;
+  },
+
+  async deleteInvestmentMovement(
+    userId: string,
+    movementId: string,
+    allMovements: InvestmentMovement[]
+  ): Promise<InvestmentMovement[]> {
+    const updated = allMovements.filter((m) => m.id !== movementId);
+    saveLocalEntity(userId, 'investmentMovements', updated);
+    return updated;
   },
 };

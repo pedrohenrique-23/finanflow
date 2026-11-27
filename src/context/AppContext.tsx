@@ -1,10 +1,13 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Category,
   CreditCard,
   CreditCardPurchase,
   DashboardMetrics,
   Installment,
+  Investment,
+  InvestmentMovement,
+  InvestmentMovementType,
   Invoice,
   InvoicePayment,
   MonthlyBudget,
@@ -13,6 +16,7 @@ import {
   RecurringRule,
   Transaction,
 } from '../domain/types';
+import { applyMovementToInvestment } from '../domain/investments';
 import {
   addMonthsToYearMonth,
   calculateMonthlyMetrics,
@@ -31,6 +35,17 @@ import {
   isCloudUserId,
 } from '../services/dataRepository';
 import { getSupabaseClient, getSupabaseCredentials } from '../services/supabase';
+import {
+  INACTIVITY_CHECK_INTERVAL_MS,
+  SESSION_EXPIRED_MESSAGE,
+  clearSessionStorage,
+  getLastActivityTimestamp,
+  isSessionInactive,
+  purgeLegacyPersistentAuth,
+  readSessionUser,
+  touchSessionActivity,
+  writeSessionUser,
+} from '../services/sessionSecurity';
 
 interface AuthUser {
   id: string;
@@ -55,9 +70,13 @@ interface AppContextType {
   recurringRules: RecurringRule[];
   recurringOccurrences: RecurringOccurrence[];
   budgets: MonthlyBudget[];
+  investments: Investment[];
+  investmentMovements: InvestmentMovement[];
   metrics: DashboardMetrics;
   isSupabaseActive: boolean;
   isOnboarded: boolean;
+  sessionExpiredMessage: string | null;
+  clearSessionExpiredMessage: () => void;
   completeOnboarding: (updates?: Partial<Profile>) => Promise<void>;
   login: (email: string, pass: string) => Promise<{ success: boolean; error?: string }>;
   register: (email: string, pass: string, name?: string) => Promise<{ success: boolean; error?: string }>;
@@ -103,6 +122,23 @@ interface AppContextType {
   dismissRecurringOccurrence: (ruleId: string, yearMonth: string) => Promise<void>;
   saveBudget: (categoryId: string, yearMonth: string, limitCents: number) => Promise<void>;
   copyPreviousMonthBudgets: (currentYm: string) => Promise<number>;
+  addInvestment: (
+    inv: Omit<Investment, 'id' | 'user_id' | 'is_archived' | 'created_at' | 'updated_at'>,
+    options?: { debitFromAccount?: boolean; entryDate?: string }
+  ) => Promise<void>;
+  updateInvestment: (inv: Investment) => Promise<void>;
+  deleteInvestment: (investmentId: string) => Promise<void>;
+  addInvestmentMovement: (params: {
+    investmentId: string;
+    type: InvestmentMovementType;
+    amountCents: number;
+    date: string;
+    quantityDelta?: number;
+    reinvested?: boolean;
+    notes?: string;
+    reflectInAccount?: boolean;
+  }) => Promise<void>;
+  deleteInvestmentMovement: (movementId: string) => Promise<void>;
   reloadAllData: () => Promise<void>;
 }
 
@@ -138,23 +174,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const todayYm = getTodayDateStr().substring(0, 7);
   const [selectedYearMonth, setSelectedYearMonth] = useState<string>(todayYm);
 
-  // Authentication State: Require explicit login; only authenticate if valid stored session exists
-  const [user, setUser] = useState<AuthUser | null>(() => {
+  const initialSessionState = useMemo(() => {
     try {
-      const stored = localStorage.getItem('finanflow_current_user');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        // Sessões antigas (ids "usr_..." do servidor local) precisam entrar de novo pelo Supabase
-        if (parsed && parsed.id && parsed.email && (isCloudUserId(parsed.id) || parsed.id === 'demo_user')) {
-          const resolvedName = getPersistedDisplayName(parsed.id, parsed.email, parsed.displayName || 'Usuário');
-          return { ...parsed, displayName: resolvedName };
-        }
+      purgeLegacyPersistentAuth(window.localStorage);
+      const { user: storedUser, expired } = readSessionUser<AuthUser>(window.sessionStorage);
+      if (
+        storedUser &&
+        storedUser.id &&
+        storedUser.email &&
+        (isCloudUserId(storedUser.id) || storedUser.id === 'demo_user')
+      ) {
+        const resolvedName = getPersistedDisplayName(
+          storedUser.id,
+          storedUser.email,
+          storedUser.displayName || 'Usuário'
+        );
+        return { user: { ...storedUser, displayName: resolvedName } as AuthUser, expired: false };
       }
-      return null;
+      return { user: null, expired };
     } catch {
-      return null;
+      return { user: null, expired: false };
     }
-  });
+  }, []);
+
+  // Authentication State: Stored in sessionStorage so closing browser/restarting PC requires new login
+  const [user, setUser] = useState<AuthUser | null>(() => initialSessionState.user);
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(() =>
+    initialSessionState.expired ? SESSION_EXPIRED_MESSAGE : null
+  );
+  const logoutInProgressRef = useRef(false);
 
   // Pre-load local state synchronously to prevent modal flickering on page refresh
   const initialLocalState = useMemo(() => {
@@ -176,6 +224,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [recurringRules, setRecurringRules] = useState<RecurringRule[]>(() => initialLocalState.recurringRules);
   const [recurringOccurrences, setRecurringOccurrences] = useState<RecurringOccurrence[]>(() => initialLocalState.recurringOccurrences);
   const [budgets, setBudgets] = useState<MonthlyBudget[]>(() => initialLocalState.budgets);
+  const [investments, setInvestments] = useState<Investment[]>(() => initialLocalState.investments);
+  const [investmentMovements, setInvestmentMovements] = useState<InvestmentMovement[]>(
+    () => initialLocalState.investmentMovements
+  );
 
   // Dedicated persistent flag for onboarding status
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean>(() => {
@@ -195,25 +247,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Valida a sessão do Supabase: se ela expirou ou foi encerrada, volta para a tela de login
   useEffect(() => {
-    if (!user || !isCloudUserId(user.id)) return;
     const supabase = getSupabaseClient();
-    if (!supabase) return;
+    if (!user) {
+      if (supabase && initialSessionState.expired) {
+        supabase.auth.signOut().catch(() => {});
+      }
+      return;
+    }
+    if (!isCloudUserId(user.id) || !supabase) return;
 
     supabase.auth.getSession().then(({ data }) => {
       if (data.session?.user.id !== user.id) {
-        localStorage.removeItem('finanflow_current_user');
+        clearSessionStorage(window.sessionStorage, window.localStorage);
         setUser(null);
       }
     });
 
     const { data: sub } = supabase.auth.onAuthStateChange((event) => {
       if (event === 'SIGNED_OUT') {
-        localStorage.removeItem('finanflow_current_user');
+        clearSessionStorage(window.sessionStorage, window.localStorage);
         setUser(null);
       }
     });
     return () => sub.subscription.unsubscribe();
-  }, [user?.id]);
+  }, [user?.id, initialSessionState.expired]);
 
   // Load all data for current user
   const reloadAllData = async (target: AuthUser | null = user) => {
@@ -248,11 +305,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setRecurringRules(data.recurringRules);
     setRecurringOccurrences(data.recurringOccurrences);
     setBudgets(data.budgets);
+    setInvestments(data.investments);
+    setInvestmentMovements(data.investmentMovements);
 
     if (user.displayName !== resolvedName) {
       const updatedUser: AuthUser = { ...user, displayName: resolvedName };
       setUser(updatedUser);
-      localStorage.setItem('finanflow_current_user', JSON.stringify(updatedUser));
+      writeSessionUser(window.sessionStorage, updatedUser);
     }
   };
 
@@ -329,7 +388,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         displayName: nextName,
       };
       setUser(updatedUser);
-      localStorage.setItem('finanflow_current_user', JSON.stringify(updatedUser));
+      writeSessionUser(window.sessionStorage, updatedUser);
       try {
         localStorage.setItem(`finanflow_display_name_${user.id}`, nextName);
         localStorage.setItem(`finanflow_display_name_${user.email.toLowerCase()}`, nextName);
@@ -393,7 +452,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       displayName: nextDisplayName,
     };
     setUser(updatedUser);
-    localStorage.setItem('finanflow_current_user', JSON.stringify(updatedUser));
+    writeSessionUser(window.sessionStorage, updatedUser);
 
     // Save persistent keys for future sessions
     try {
@@ -423,7 +482,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const rememberAccount = (u: AuthUser) => {
     try {
-      localStorage.setItem('finanflow_current_user', JSON.stringify(u));
+      touchSessionActivity(window.sessionStorage, Date.now(), 0);
+      writeSessionUser(window.sessionStorage, u);
       localStorage.setItem(`finanflow_display_name_${u.id}`, u.displayName);
       localStorage.setItem(`finanflow_display_name_${u.email.toLowerCase()}`, u.displayName);
       const raw = localStorage.getItem('finanflow_registered_accounts');
@@ -446,6 +506,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const startSession = async (u: AuthUser) => {
+    setSessionExpiredMessage(null);
     // Para usuários locais (demo), adota imediatamente; para usuários na nuvem (Supabase),
     // DataRepository.loadAll decide se a conta na nuvem está vazia antes de migrar dados legados.
     if (!isCloudUserId(u.id)) {
@@ -458,6 +519,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const login = async (email: string, pass: string): Promise<{ success: boolean; error?: string }> => {
     const trimmedEmail = email.trim().toLowerCase();
+    setSessionExpiredMessage(null);
 
     // Conta de demonstração: fica apenas neste aparelho
     if (trimmedEmail === 'demo@finanflow.app') {
@@ -467,8 +529,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         email: 'demo@finanflow.app',
         displayName: resolvedName,
       };
+      touchSessionActivity(window.sessionStorage, Date.now(), 0);
+      writeSessionUser(window.sessionStorage, u);
       setUser(u);
-      localStorage.setItem('finanflow_current_user', JSON.stringify(u));
       await reloadAllData(u);
       return { success: true };
     }
@@ -535,19 +598,91 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
-  const logout = async () => {
-    if (user && isCloudUserId(user.id)) {
-      await flushPendingSync(user.id);
-    }
-    const supabase = getSupabaseClient();
-    if (supabase) {
+  const performLogout = useCallback(
+    async (reason: 'manual' | 'inactivity') => {
+      if (logoutInProgressRef.current) return;
+      logoutInProgressRef.current = true;
       try {
-        await supabase.auth.signOut();
-      } catch {}
+        if (user && isCloudUserId(user.id)) {
+          await flushPendingSync(user.id);
+        }
+        const supabase = getSupabaseClient();
+        if (supabase) {
+          try {
+            await supabase.auth.signOut();
+          } catch {}
+        }
+        clearSessionStorage(window.sessionStorage, window.localStorage);
+        setSessionExpiredMessage(reason === 'inactivity' ? SESSION_EXPIRED_MESSAGE : null);
+        setUser(null);
+      } finally {
+        logoutInProgressRef.current = false;
+      }
+    },
+    [user?.id]
+  );
+
+  const logout = useCallback(() => performLogout('manual'), [performLogout]);
+
+  const clearSessionExpiredMessage = useCallback(() => {
+    setSessionExpiredMessage(null);
+  }, []);
+
+  // Encerramento automático após 30 minutos de inatividade (incluindo retorno após suspender PC/aba)
+  useEffect(() => {
+    if (!user) return;
+
+    touchSessionActivity(window.sessionStorage, Date.now(), 0);
+
+    const checkInactivity = () => {
+      const last = getLastActivityTimestamp(window.sessionStorage);
+      if (isSessionInactive(last, Date.now())) {
+        void performLogout('inactivity');
+        return true;
+      }
+      return false;
+    };
+
+    const handleUserActivity = () => {
+      if (!checkInactivity()) {
+        touchSessionActivity(window.sessionStorage, Date.now());
+      }
+    };
+
+    const handleWakeOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (!checkInactivity()) {
+        touchSessionActivity(window.sessionStorage, Date.now());
+      }
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click',
+    ];
+    for (const evt of activityEvents) {
+      window.addEventListener(evt, handleUserActivity, { passive: true });
     }
-    localStorage.removeItem('finanflow_current_user');
-    setUser(null);
-  };
+    window.addEventListener('focus', handleWakeOrFocus);
+    document.addEventListener('visibilitychange', handleWakeOrFocus);
+
+    const interval = setInterval(() => {
+      checkInactivity();
+    }, INACTIVITY_CHECK_INTERVAL_MS);
+
+    return () => {
+      for (const evt of activityEvents) {
+        window.removeEventListener(evt, handleUserActivity);
+      }
+      window.removeEventListener('focus', handleWakeOrFocus);
+      document.removeEventListener('visibilitychange', handleWakeOrFocus);
+      clearInterval(interval);
+    };
+  }, [user?.id, performLogout]);
 
   const addTransaction = async (txData: Omit<Transaction, 'id' | 'user_id'>) => {
     if (!user) return;
@@ -877,6 +1012,172 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return copiedCount;
   };
 
+  const resolveInvestmentTxCategoryId = (txType: 'income' | 'expense'): string => {
+    if (txType === 'income') {
+      const yieldCat = categories.find(
+        (c) => c.type === 'income' && !c.is_archived && c.name.toLowerCase().includes('rendimento')
+      );
+      if (yieldCat) return yieldCat.id;
+      const anyInc = categories.find((c) => c.type === 'income' && !c.is_archived);
+      return anyInc?.id || 'cat_inc_4';
+    }
+    const otherExp = categories.find(
+      (c) => c.type === 'expense' && !c.is_archived && c.name.toLowerCase().includes('outros')
+    );
+    if (otherExp) return otherExp.id;
+    const anyExp = categories.find((c) => c.type === 'expense' && !c.is_archived);
+    return anyExp?.id || 'cat_exp_10';
+  };
+
+  const addInvestment = async (
+    invData: Omit<Investment, 'id' | 'user_id' | 'is_archived' | 'created_at' | 'updated_at'>,
+    options?: { debitFromAccount?: boolean; entryDate?: string }
+  ) => {
+    if (!user) return;
+    const nowIso = new Date().toISOString();
+    const entryDate = options?.entryDate || getTodayDateStr();
+    const newInv: Investment = {
+      ...invData,
+      id: `inv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      user_id: user.id,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const updatedInvestments = await DataRepository.saveInvestment(user.id, newInv, investments);
+    setInvestments(updatedInvestments);
+
+    if (newInv.invested_amount_cents > 0) {
+      let linkedTxId: string | undefined;
+      if (options?.debitFromAccount) {
+        const txId = `tx_inv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const tx: Transaction = {
+          id: txId,
+          user_id: user.id,
+          description: `Aporte: ${newInv.name}`,
+          amount_cents: newInv.invested_amount_cents,
+          type: 'expense',
+          category_id: resolveInvestmentTxCategoryId('expense'),
+          date: entryDate,
+          status: 'completed',
+          payment_method: 'account',
+          origin_id: newInv.id,
+        };
+        const updatedTx = await DataRepository.saveTransaction(user.id, tx, transactions);
+        setTransactions(updatedTx);
+        linkedTxId = txId;
+      }
+
+      const mov: InvestmentMovement = {
+        id: `inv_mov_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        user_id: user.id,
+        investment_id: newInv.id,
+        type: 'aporte',
+        amount_cents: newInv.invested_amount_cents,
+        date: entryDate,
+        quantity_delta: newInv.quantity,
+        notes: 'Aplicação inicial',
+        linked_transaction_id: linkedTxId,
+        created_at: nowIso,
+      };
+      const updatedMovements = await DataRepository.saveInvestmentMovement(user.id, mov, investmentMovements);
+      setInvestmentMovements(updatedMovements);
+    }
+  };
+
+  const updateInvestment = async (inv: Investment) => {
+    if (!user) return;
+    const updated = await DataRepository.saveInvestment(
+      user.id,
+      { ...inv, updated_at: new Date().toISOString() },
+      investments
+    );
+    setInvestments(updated);
+  };
+
+  const deleteInvestment = async (investmentId: string) => {
+    if (!user) return;
+    const res = await DataRepository.deleteInvestment(user.id, investmentId, investments, investmentMovements);
+    setInvestments(res.investments);
+    setInvestmentMovements(res.movements);
+  };
+
+  const addInvestmentMovement = async (params: {
+    investmentId: string;
+    type: InvestmentMovementType;
+    amountCents: number;
+    date: string;
+    quantityDelta?: number;
+    reinvested?: boolean;
+    notes?: string;
+    reflectInAccount?: boolean;
+  }) => {
+    if (!user) return;
+    const target = investments.find((i) => i.id === params.investmentId);
+    if (!target) return;
+
+    const updatedAsset = applyMovementToInvestment(target, {
+      type: params.type,
+      amountCents: params.amountCents,
+      quantityDelta: params.quantityDelta,
+      reinvested: params.reinvested,
+    });
+    const updatedInvestments = await DataRepository.saveInvestment(user.id, updatedAsset, investments);
+    setInvestments(updatedInvestments);
+
+    let linkedTxId: string | undefined;
+    if (params.reflectInAccount && params.amountCents > 0 && params.type !== 'ajuste') {
+      const txId = `tx_inv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const isExpense = params.type === 'aporte';
+      const labelPrefix =
+        params.type === 'aporte'
+          ? 'Aporte'
+          : params.type === 'resgate'
+            ? 'Resgate'
+            : 'Rendimento';
+
+      const tx: Transaction = {
+        id: txId,
+        user_id: user.id,
+        description: `${labelPrefix}: ${target.name}`,
+        amount_cents: params.amountCents,
+        type: isExpense ? 'expense' : 'income',
+        category_id: resolveInvestmentTxCategoryId(isExpense ? 'expense' : 'income'),
+        date: params.date,
+        status: 'completed',
+        payment_method: 'account',
+        origin_id: target.id,
+        notes: params.notes,
+      };
+      const updatedTx = await DataRepository.saveTransaction(user.id, tx, transactions);
+      setTransactions(updatedTx);
+      linkedTxId = txId;
+    }
+
+    const mov: InvestmentMovement = {
+      id: `inv_mov_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      user_id: user.id,
+      investment_id: target.id,
+      type: params.type,
+      amount_cents: params.amountCents,
+      date: params.date,
+      quantity_delta: params.quantityDelta,
+      reinvested: params.reinvested,
+      notes: params.notes,
+      linked_transaction_id: linkedTxId,
+      created_at: new Date().toISOString(),
+    };
+    const updatedMovements = await DataRepository.saveInvestmentMovement(user.id, mov, investmentMovements);
+    setInvestmentMovements(updatedMovements);
+  };
+
+  const deleteInvestmentMovement = async (movementId: string) => {
+    if (!user) return;
+    const updated = await DataRepository.deleteInvestmentMovement(user.id, movementId, investmentMovements);
+    setInvestmentMovements(updated);
+  };
+
   const completeOnboarding = async (updates?: Partial<Profile>) => {
     setHasCompletedOnboarding(true);
     const userId = user?.id || 'guest';
@@ -898,7 +1199,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         displayName: nextName,
       };
       setUser(updatedUser);
-      localStorage.setItem('finanflow_current_user', JSON.stringify(updatedUser));
+      writeSessionUser(window.sessionStorage, updatedUser);
       try {
         localStorage.setItem(`finanflow_display_name_${user.id}`, nextName);
         localStorage.setItem(`finanflow_display_name_${user.email.toLowerCase()}`, nextName);
@@ -940,9 +1241,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         recurringRules,
         recurringOccurrences,
         budgets,
+        investments,
+        investmentMovements,
         metrics,
         isSupabaseActive,
         isOnboarded,
+        sessionExpiredMessage,
+        clearSessionExpiredMessage,
         completeOnboarding,
         login,
         register,
@@ -968,6 +1273,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dismissRecurringOccurrence,
         saveBudget,
         copyPreviousMonthBudgets,
+        addInvestment,
+        updateInvestment,
+        deleteInvestment,
+        addInvestmentMovement,
+        deleteInvestmentMovement,
         reloadAllData,
       }}
     >

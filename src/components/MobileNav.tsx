@@ -6,6 +6,7 @@ import {
   Repeat,
   PieChart,
   Settings,
+  TrendingUp,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
@@ -25,6 +26,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, setActiveTab })
     { id: 'dashboard', label: 'Início', icon: LayoutDashboard },
     { id: 'transactions', label: 'Extrato', icon: ArrowLeftRight },
     { id: 'cards', label: 'Cartões', icon: CreditCard },
+    { id: 'investments', label: 'Investimentos', shortLabel: 'Invest.', icon: TrendingUp },
     {
       id: 'recurring',
       label: 'Recorrentes',
@@ -32,7 +34,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, setActiveTab })
       icon: Repeat,
       badge: pendingRecurringCount > 0,
     },
-    { id: 'budgets', label: 'Orçamentos', icon: PieChart },
+    { id: 'budgets', label: 'Orçamentos', shortLabel: 'Metas', icon: PieChart },
     { id: 'settings', label: 'Ajustes', icon: Settings },
   ];
 
