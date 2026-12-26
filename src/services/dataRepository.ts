@@ -661,6 +661,17 @@ export const DataRepository = {
     return updated;
   },
 
+  async saveTransactionsBatch(
+    userId: string,
+    newTxs: Transaction[],
+    allTx: Transaction[]
+  ): Promise<Transaction[]> {
+    if (newTxs.length === 0) return allTx;
+    const updated = [...newTxs, ...allTx];
+    saveLocalEntity(userId, 'transactions', updated);
+    return updated;
+  },
+
   async deleteTransaction(userId: string, txId: string, allTx: Transaction[]): Promise<Transaction[]> {
     const updated = allTx.filter((t) => t.id !== txId);
     saveLocalEntity(userId, 'transactions', updated);

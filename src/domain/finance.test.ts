@@ -15,6 +15,7 @@ import {
   isRecurrenceAlreadyConfirmed,
   addMonthsToYearMonth,
   deriveInvoicesFromInstallments,
+  buildConfirmedRecurringTransaction,
 } from './finance';
 import {
   CreditCard,
@@ -22,6 +23,7 @@ import {
   Invoice,
   InvoicePayment,
   RecurringOccurrence,
+  RecurringRule,
   Transaction,
 } from './types';
 
@@ -536,5 +538,58 @@ test('deriveInvoicesFromInstallments agrupa 1 fatura por cartão/mês, ignora ó
   assert.equal(derived[0].total_amount_cents, 75000);
   assert.equal(derived[0].paid_amount_cents, 75000);
   assert.equal(derived[0].status, 'paid');
+});
+
+test('buildConfirmedRecurringTransaction confirma o valor da recorrência mas lança transação no extrato como pendente', () => {
+  const expenseRule: RecurringRule = {
+    id: 'rule-aluguel',
+    user_id: 'u1',
+    description: 'Aluguel',
+    amount_cents: toCents(1500),
+    type: 'expense',
+    category_id: 'cat_exp_1',
+    frequency: 'monthly',
+    day_of_month: 10,
+    start_date: '2026-01-01',
+    is_active: true,
+  };
+
+  const { transaction: expTx, occurrence: expOcc } = buildConfirmedRecurringTransaction({
+    rule: expenseRule,
+    yearMonth: '2026-12',
+    userId: 'u1',
+    customAmountCents: toCents(1650),
+  });
+
+  assert.equal(expOcc.status, 'confirmed');
+  assert.equal(expOcc.amount_cents, toCents(1650));
+  assert.equal(expTx.status, 'pending');
+  assert.equal(expTx.amount_cents, toCents(1650));
+  assert.equal(expTx.date, '2026-12-10');
+  assert.equal(expTx.due_date, '2026-12-10');
+  assert.equal(expTx.is_recurring, true);
+
+  const incomeRule: RecurringRule = {
+    id: 'rule-salario',
+    user_id: 'u1',
+    description: 'Salário',
+    amount_cents: toCents(5000),
+    type: 'income',
+    category_id: 'cat_inc_1',
+    frequency: 'monthly',
+    day_of_month: 5,
+    start_date: '2026-01-01',
+    is_active: true,
+  };
+
+  const { transaction: incTx, occurrence: incOcc } = buildConfirmedRecurringTransaction({
+    rule: incomeRule,
+    yearMonth: '2026-12',
+    userId: 'u1',
+  });
+
+  assert.equal(incOcc.status, 'confirmed');
+  assert.equal(incTx.status, 'pending');
+  assert.equal(incTx.amount_cents, toCents(5000));
 });
 

@@ -19,6 +19,7 @@ import {
 import { applyMovementToInvestment } from '../domain/investments';
 import {
   addMonthsToYearMonth,
+  buildConfirmedRecurringTransaction,
   calculateMonthlyMetrics,
   deriveInvoicesFromInstallments,
   deriveTransactionStatus,
@@ -46,6 +47,7 @@ import {
   touchSessionActivity,
   writeSessionUser,
 } from '../services/sessionSecurity';
+import { learnCategoryRules } from '../services/categoryRules';
 
 interface AuthUser {
   id: string;
@@ -87,6 +89,7 @@ interface AppContextType {
     newPassword?: string;
   }) => Promise<{ success: boolean; error?: string; message?: string }>;
   addTransaction: (tx: Omit<Transaction, 'id' | 'user_id'>) => Promise<void>;
+  addTransactionsBatch: (txs: Array<Omit<Transaction, 'id' | 'user_id'>>) => Promise<number>;
   updateTransaction: (tx: Transaction) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
   addCard: (card: Omit<CreditCard, 'id' | 'user_id'>) => Promise<void>;
@@ -693,12 +696,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     const updated = await DataRepository.saveTransaction(user.id, newTx, transactions);
     setTransactions(updated);
+    if ((newTx.type === 'income' || newTx.type === 'expense') && !newTx.is_invoice_payment && newTx.category_id) {
+      learnCategoryRules(user.id, [
+        { description: newTx.description, categoryId: newTx.category_id, type: newTx.type },
+      ]);
+    }
+  };
+
+  const addTransactionsBatch = async (txsData: Array<Omit<Transaction, 'id' | 'user_id'>>): Promise<number> => {
+    if (!user || txsData.length === 0) return 0;
+    const now = Date.now();
+    const newTxs: Transaction[] = txsData.map((txData, idx) => ({
+      ...txData,
+      id: `tx_${now}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+      user_id: user.id,
+    }));
+    const updated = await DataRepository.saveTransactionsBatch(user.id, newTxs, transactions);
+    setTransactions(updated);
+    const rulesToLearn = newTxs
+      .filter(
+        (tx): tx is Transaction & { type: 'income' | 'expense' } =>
+          (tx.type === 'income' || tx.type === 'expense') && !tx.is_invoice_payment && Boolean(tx.category_id)
+      )
+      .map((tx) => ({ description: tx.description, categoryId: tx.category_id, type: tx.type }));
+    if (rulesToLearn.length > 0) {
+      learnCategoryRules(user.id, rulesToLearn);
+    }
+    return newTxs.length;
   };
 
   const updateTransaction = async (tx: Transaction) => {
     if (!user) return;
     const updated = await DataRepository.saveTransaction(user.id, tx, transactions);
     setTransactions(updated);
+    if ((tx.type === 'income' || tx.type === 'expense') && !tx.is_invoice_payment && tx.category_id) {
+      learnCategoryRules(user.id, [
+        { description: tx.description, categoryId: tx.category_id, type: tx.type },
+      ]);
+    }
   };
 
   const deleteTransaction = async (id: string) => {
@@ -895,36 +930,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return; // Already confirmed
     }
 
-    const amount = customAmountCents ?? rule.amount_cents;
-    const expectedDay = String(Math.min(rule.day_of_month, 28)).padStart(2, '0');
-    const txDate = `${yearMonth}-${expectedDay}`;
-
-    // Create real transaction
-    const newTx: Transaction = {
-      id: `tx_rec_${ruleId}_${yearMonth}`,
-      user_id: user.id,
-      description: rule.description,
-      amount_cents: amount,
-      type: rule.type,
-      category_id: rule.category_id,
-      date: txDate,
-      due_date: txDate,
-      status: 'completed',
-      payment_method: 'account',
-      is_recurring: true,
-      recurring_rule_id: rule.id,
-    };
-
-    const newOcc: RecurringOccurrence = {
-      id: `${ruleId}_${yearMonth}`,
-      user_id: user.id,
-      rule_id: ruleId,
-      year_month: yearMonth,
-      expected_date: txDate,
-      amount_cents: amount,
-      status: 'confirmed',
-      transaction_id: newTx.id,
-    };
+    const { transaction: newTx, occurrence: newOcc } = buildConfirmedRecurringTransaction({
+      rule,
+      yearMonth,
+      userId: user.id,
+      customAmountCents,
+    });
 
     const updatedTxs = [newTx, ...transactions];
     const updatedOccs = [
@@ -1255,6 +1266,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateProfile,
         updateUserCredentials,
         addTransaction,
+        addTransactionsBatch,
         updateTransaction,
         deleteTransaction,
         addCard,

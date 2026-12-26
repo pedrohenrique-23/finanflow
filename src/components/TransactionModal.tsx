@@ -1,8 +1,53 @@
-import React, { useState, useEffect } from 'react';
-import { X, Check, ArrowDownLeft, ArrowUpRight, Calendar, Tag, CreditCard } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { X, Check, ArrowDownLeft, ArrowUpRight, Zap, Mic, MicOff } from 'lucide-react';
 import { Transaction, TransactionType, PaymentMethod } from '../domain/types';
-import { toCents, fromCents, getTodayDateStr } from '../domain/finance';
+import { toCents, fromCents, getTodayDateStr, formatCurrencyBRL } from '../domain/finance';
+import { parseQuickEntry } from '../domain/quickEntry';
+import { loadCategoryRules } from '../services/categoryRules';
 import { useApp } from '../context/AppContext';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+}
+
+interface SpeechRecognitionInstanceLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  onstart: (() => void) | null;
+  onend: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstanceLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
 
 interface TransactionModalProps {
   isOpen: boolean;
@@ -15,7 +60,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   onClose,
   transactionToEdit,
 }) => {
-  const { categories, creditCards, addTransaction, updateTransaction, selectedYearMonth } = useApp();
+  const { user, categories, creditCards, addTransaction, updateTransaction, selectedYearMonth } = useApp();
 
   const [type, setType] = useState<TransactionType>('expense');
   const [description, setDescription] = useState('');
@@ -27,6 +72,33 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const [status, setStatus] = useState<'completed' | 'pending'>('completed');
   const [notes, setNotes] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [quickText, setQuickText] = useState('');
+  const [quickFeedback, setQuickFeedback] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
+  const [isListening, setIsListening] = useState(false);
+  const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const isVoiceSupported = typeof window !== 'undefined' && getSpeechRecognitionCtor() !== null;
+
+  const stopVoiceRecognition = useCallback((abort = false) => {
+    const rec = recognitionRef.current;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      rec.onstart = null;
+      try {
+        if (abort) rec.abort();
+        else rec.stop();
+      } catch {}
+      recognitionRef.current = null;
+    }
+    setIsListening(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopVoiceRecognition(true);
+    };
+  }, [stopVoiceRecognition]);
 
   useEffect(() => {
     if (transactionToEdit) {
@@ -51,7 +123,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setNotes('');
     }
     setErrorMsg('');
-  }, [transactionToEdit, isOpen, selectedYearMonth]);
+    setQuickText('');
+    setQuickFeedback(null);
+    stopVoiceRecognition(true);
+  }, [transactionToEdit, isOpen, selectedYearMonth, stopVoiceRecognition]);
 
   // Filter categories matching current transaction type
   const availableCategories = categories.filter((c) => c.type === type && !c.is_archived);
@@ -66,6 +141,131 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   }, [type, availableCategories, categoryId]);
 
   if (!isOpen) return null;
+
+  const applyQuickEntryText = (rawText: string) => {
+    setErrorMsg('');
+    const learnedRules = user ? loadCategoryRules(user.id) : [];
+    const parsed = parseQuickEntry({
+      text: rawText,
+      categories,
+      learnedRules,
+      referenceDateStr: getTodayDateStr(),
+      defaultType: type === 'income' ? 'income' : 'expense',
+    });
+
+    if (!parsed) {
+      setQuickFeedback({
+        kind: 'warn',
+        text: 'Informe um valor no texto. Ex: "Gastei 45,90 no Uber no crédito hoje".',
+      });
+      return;
+    }
+
+    setType(parsed.type);
+    setDescription(parsed.description);
+    setAmountStr(fromCents(parsed.amountCents).toFixed(2));
+    setDate(parsed.date);
+    setDueDate(parsed.date);
+    setPaymentMethod(parsed.paymentMethod);
+    setStatus(parsed.status);
+    if (parsed.categoryId) {
+      setCategoryId(parsed.categoryId);
+    }
+
+    const catName = categories.find((c) => c.id === parsed.categoryId)?.name;
+    setQuickFeedback({
+      kind: 'ok',
+      text: `Preenchido: ${parsed.description} · ${formatCurrencyBRL(parsed.amountCents)}${catName ? ` · ${catName}` : ''}`,
+    });
+  };
+
+  const handleApplyQuickEntry = () => {
+    applyQuickEntryText(quickText);
+  };
+
+  const handleToggleVoice = () => {
+    if (isListening) {
+      stopVoiceRecognition(false);
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setQuickFeedback({
+        kind: 'warn',
+        text: 'Ditado por voz não suportado neste navegador. Use Chrome, Edge ou Android.',
+      });
+      return;
+    }
+
+    try {
+      const recognition = new Ctor();
+      recognition.lang = 'pt-BR';
+      recognition.interimResults = true;
+      recognition.continuous = false;
+      recognition.maxAlternatives = 1;
+
+      let finalTranscript = '';
+
+      recognition.onstart = () => {
+        setIsListening(true);
+        setQuickFeedback({
+          kind: 'ok',
+          text: 'Ouvindo... Fale algo como "Gastei 35 reais no almoço hoje".',
+        });
+      };
+
+      recognition.onresult = (event) => {
+        let combined = '';
+        let nextFinal = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const result = event.results[i];
+          const text = result[0]?.transcript || '';
+          combined += text;
+          if (result.isFinal) {
+            nextFinal += text;
+          }
+        }
+        finalTranscript = nextFinal;
+        const cleanLive = combined.trim();
+        if (cleanLive) {
+          setQuickText(cleanLive);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        const msg =
+          event.error === 'not-allowed' || event.error === 'service-not-allowed'
+            ? 'Permissão de microfone negada no navegador.'
+            : event.error === 'no-speech'
+            ? 'Nenhuma fala detectada. Tente novamente.'
+            : event.error === 'network'
+            ? 'Falha de rede no reconhecimento de voz do navegador.'
+            : 'Não foi possível captar o áudio. Tente novamente.';
+        setQuickFeedback({ kind: 'warn', text: msg });
+        stopVoiceRecognition(true);
+      };
+
+      recognition.onend = () => {
+        recognitionRef.current = null;
+        setIsListening(false);
+        const textToApply = finalTranscript.trim();
+        if (textToApply) {
+          setQuickText(textToApply);
+          applyQuickEntryText(textToApply);
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      stopVoiceRecognition(true);
+      setQuickFeedback({
+        kind: 'warn',
+        text: 'Não foi possível iniciar o microfone neste navegador.',
+      });
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -132,6 +332,67 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
           <div className="modal-body">
+            {!transactionToEdit && (
+              <div className="quick-entry-box">
+                <label className="form-label" htmlFor="tx-quick-entry">
+                  Preenchimento rápido por texto
+                </label>
+                <div className="quick-entry-row">
+                  <input
+                    id="tx-quick-entry"
+                    type="text"
+                    className="form-input"
+                    placeholder="Ex: Gastei 45,90 no Uber no crédito hoje"
+                    value={quickText}
+                    onChange={(e) => {
+                      setQuickText(e.target.value);
+                      if (quickFeedback) setQuickFeedback(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleApplyQuickEntry();
+                      }
+                    }}
+                  />
+                  <div className="quick-entry-actions">
+                    <button
+                      type="button"
+                      className={`btn btn-secondary quick-entry-mic-btn ${isListening ? 'is-listening' : ''}`}
+                      onClick={handleToggleVoice}
+                      disabled={!isVoiceSupported}
+                      title={
+                        !isVoiceSupported
+                          ? 'Ditado por voz disponível no Chrome, Edge e Android'
+                          : isListening
+                          ? 'Parar ditado por voz'
+                          : 'Ditar lançamento por voz'
+                      }
+                      aria-label={isListening ? 'Parar ditado por voz' : 'Ditar lançamento por voz'}
+                      aria-pressed={isListening}
+                    >
+                      {isListening ? <MicOff size={15} /> : <Mic size={15} />}
+                      {isListening && <span>Parar</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary quick-entry-btn"
+                      onClick={handleApplyQuickEntry}
+                    >
+                      <Zap size={14} />
+                      <span>Aplicar</span>
+                    </button>
+                  </div>
+                </div>
+                {quickFeedback && (
+                  <p className={`quick-entry-feedback ${quickFeedback.kind === 'warn' ? 'is-warn' : 'is-ok'}`}>
+                    {quickFeedback.text}
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Tipo Selector */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', marginBottom: '1.25rem' }}>
             <button

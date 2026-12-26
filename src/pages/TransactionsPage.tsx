@@ -17,8 +17,10 @@ import {
   DollarSign,
   X,
   ExternalLink,
+  Upload,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { ImportStatementModal } from '../components/ImportStatementModal';
 import { Transaction, Invoice, CreditCard as CreditCardType, TransactionType } from '../domain/types';
 import {
   formatCurrencyBRL,
@@ -73,6 +75,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
     transactions,
     categories,
     selectedYearMonth,
+    setSelectedYearMonth,
     deleteTransaction,
     updateTransaction,
     creditCards,
@@ -95,6 +98,10 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
   const [payDate, setPayDate] = useState(getTodayDateStr());
   const [payNotes, setPayNotes] = useState('');
   const [payError, setPayError] = useState('');
+
+  // Statement import modal state
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [importNotice, setImportNotice] = useState<{ count: number; targetYearMonth?: string } | null>(null);
 
   // 1. Regular transactions for the selected month (excluding invoice payment mirror transactions)
   const regularItems = useMemo<DisplayItem[]>(() => {
@@ -246,7 +253,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
 
   // Toggle status for regular transactions
   const handleToggleStatus = async (tx: Transaction) => {
-    const isNowCompleted = tx.status === 'pending';
+    const isNowCompleted = tx.status !== 'completed';
     const today = getTodayDateStr();
     await updateTransaction({
       ...tx,
@@ -398,11 +405,57 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
           </div>
         </div>
 
-        <button onClick={onOpenNewTx} className="btn btn-primary" style={{ flexShrink: 0 }}>
-          <PlusCircle size={16} />
-          <span>Novo Lançamento</span>
-        </button>
+        <div className="transactions-bar-actions">
+          <button
+            type="button"
+            onClick={() => setIsImportModalOpen(true)}
+            className="btn btn-secondary"
+          >
+            <Upload size={16} />
+            <span>Importar Extrato</span>
+          </button>
+          <button type="button" onClick={onOpenNewTx} className="btn btn-primary">
+            <PlusCircle size={16} />
+            <span>Novo Lançamento</span>
+          </button>
+        </div>
       </div>
+
+      {importNotice && (
+        <div className="alert-banner info import-success-banner">
+          <div className="import-success-copy">
+            <CheckCircle size={16} style={{ flexShrink: 0 }} />
+            <span>
+              {importNotice.count} lançamento{importNotice.count === 1 ? '' : 's'} importado
+              {importNotice.count === 1 ? '' : 's'} com sucesso.
+            </span>
+          </div>
+          <div className="import-success-actions">
+            {importNotice.targetYearMonth && importNotice.targetYearMonth !== selectedYearMonth && (
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => {
+                  if (importNotice.targetYearMonth) {
+                    setSelectedYearMonth(importNotice.targetYearMonth);
+                  }
+                  setImportNotice(null);
+                }}
+              >
+                Ver mês {importNotice.targetYearMonth.split('-').reverse().join('/')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Fechar aviso"
+              onClick={() => setImportNotice(null)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Transactions & Invoices Table Container */}
       <div className="tx-table-container">
@@ -1100,6 +1153,14 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
           </div>
         </div>
       )}
+
+      <ImportStatementModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        onImported={(count, targetYearMonth) => {
+          setImportNotice({ count, targetYearMonth });
+        }}
+      />
     </div>
   );
 };

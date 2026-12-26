@@ -196,7 +196,7 @@ export const RecurringPage: React.FC = () => {
             Lançamentos Recorrentes ({selectedYearMonth})
           </h2>
           <p style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
-            Confirmação consciente obrigatória antes de gerar movimentações definitivas
+            Confirme o valor do mês para lançar a movimentação como pendente no extrato
           </p>
         </div>
 
@@ -222,7 +222,7 @@ export const RecurringPage: React.FC = () => {
             <span>Ocorrências Previstas para {selectedYearMonth}</span>
           </h3>
           <span className="card-subtitle">
-            Regra Financeira: Ocorrências só geram transações reais no extrato após sua confirmação
+            Ao confirmar o valor, a movimentação é lançada como pendente no extrato até você marcar como paga ou recebida
           </span>
         </div>
 
@@ -314,7 +314,7 @@ export const RecurringPage: React.FC = () => {
                             <button
                               onClick={() => handleConfirmSingle(rule.id, amountCents)}
                               className="btn btn-primary btn-sm"
-                              title="Confirmar lançamento no extrato"
+                              title="Confirmar valor e lançar como pendente no extrato"
                             >
                               <CheckCircle2 size={14} />
                               <span>Confirmar</span>
@@ -326,7 +326,7 @@ export const RecurringPage: React.FC = () => {
                                 setAdjustedAmountStr(String(fromCents(amountCents)));
                               }}
                               className="btn btn-secondary btn-sm"
-                              title="Ajustar valor antes de lançar"
+                              title="Ajustar valor antes de lançar como pendente"
                             >
                               <Edit3 size={14} />
                               <span>Ajustar</span>

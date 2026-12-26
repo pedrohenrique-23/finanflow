@@ -469,6 +469,51 @@ export function isRecurrenceAlreadyConfirmed(
 }
 
 /**
+ * Builds the transaction and occurrence records when confirming a recurring rule for a month.
+ * Confirming validates only the occurrence and its amount; the resulting transaction enters
+ * the ledger as 'pending' so the user explicitly marks it as paid/received when settled.
+ */
+export function buildConfirmedRecurringTransaction(params: {
+  rule: RecurringRule;
+  yearMonth: string;
+  userId: string;
+  customAmountCents?: number;
+}): { transaction: Transaction; occurrence: RecurringOccurrence } {
+  const { rule, yearMonth, userId, customAmountCents } = params;
+  const amount = customAmountCents ?? rule.amount_cents;
+  const expectedDay = String(Math.min(rule.day_of_month, 28)).padStart(2, '0');
+  const txDate = `${yearMonth}-${expectedDay}`;
+
+  const transaction: Transaction = {
+    id: `tx_rec_${rule.id}_${yearMonth}`,
+    user_id: userId,
+    description: rule.description,
+    amount_cents: amount,
+    type: rule.type,
+    category_id: rule.category_id,
+    date: txDate,
+    due_date: txDate,
+    status: 'pending',
+    payment_method: 'account',
+    is_recurring: true,
+    recurring_rule_id: rule.id,
+  };
+
+  const occurrence: RecurringOccurrence = {
+    id: `${rule.id}_${yearMonth}`,
+    user_id: userId,
+    rule_id: rule.id,
+    year_month: yearMonth,
+    expected_date: txDate,
+    amount_cents: amount,
+    status: 'confirmed',
+    transaction_id: transaction.id,
+  };
+
+  return { transaction, occurrence };
+}
+
+/**
  * Derives exactly one Invoice per (card_id, cycle_year_month) from installments,
  * ignoring orphaned installments whose card does not exist when cards are loaded,
  * and matching payments by invoice_id first (with cycle-date fallback for legacy payments).
