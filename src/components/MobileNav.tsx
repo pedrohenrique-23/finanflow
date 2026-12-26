@@ -7,6 +7,7 @@ import {
   PieChart,
   Settings,
   TrendingUp,
+  MessageSquareText,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
@@ -35,6 +36,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, setActiveTab })
       badge: pendingRecurringCount > 0,
     },
     { id: 'budgets', label: 'Orçamentos', shortLabel: 'Metas', icon: PieChart },
+    { id: 'assistant', label: 'Assistente', shortLabel: 'Assist.', icon: MessageSquareText },
     { id: 'settings', label: 'Ajustes', icon: Settings },
   ];
 

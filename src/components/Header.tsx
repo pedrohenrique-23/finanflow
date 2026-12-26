@@ -31,6 +31,8 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, onOpenNewTx, onOpenPr
         return 'Orçamentos';
       case 'categories':
         return 'Categorias';
+      case 'assistant':
+        return 'Assistente Financeiro';
       case 'settings':
         return 'Configurações';
       case 'database':
@@ -40,7 +42,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, onOpenNewTx, onOpenPr
     }
   };
 
-  const showMonthPicker = ['dashboard', 'transactions', 'cards', 'investments', 'recurring', 'budgets'].includes(activeTab);
+  const showMonthPicker = ['dashboard', 'transactions', 'cards', 'investments', 'recurring', 'budgets', 'assistant'].includes(activeTab);
 
   return (
     <header className="top-header">

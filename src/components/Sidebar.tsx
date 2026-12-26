@@ -11,6 +11,7 @@ import {
   User,
   Edit3,
   TrendingUp,
+  MessageSquareText,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -49,6 +50,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     { id: 'budgets', label: 'Orçamentos', icon: PieChart },
     { id: 'categories', label: 'Categorias', icon: Tag },
+    { id: 'assistant', label: 'Assistente', icon: MessageSquareText },
     { id: 'settings', label: 'Configurações', icon: Settings },
   ];
 

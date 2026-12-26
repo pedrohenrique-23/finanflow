@@ -16,6 +16,7 @@ import { RecurringPage } from './pages/RecurringPage';
 import { BudgetsPage } from './pages/BudgetsPage';
 import { CategoriesPage } from './pages/CategoriesPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { AssistantPage } from './pages/AssistantPage';
 import { DatabaseConfigPage } from './pages/DatabaseConfigPage';
 import { TransactionModal } from './components/TransactionModal';
 import { OnboardingModal } from './components/OnboardingModal';
@@ -107,6 +108,8 @@ function MainApp() {
         return <BudgetsPage />;
       case 'categories':
         return <CategoriesPage />;
+      case 'assistant':
+        return <AssistantPage />;
       case 'settings':
         return <SettingsPage />;
       case 'database':
