@@ -13,9 +13,10 @@ import {
   RecurringRule,
   Transaction,
 } from '../domain/types';
-import { generateInstallments, toCents } from '../domain/finance';
+import { generateInstallments, restoreLiquidatedInstallments } from '../domain/finance';
 import { getSupabaseClient } from './supabase';
 import { hasRemoteCloudData } from './syncHelpers';
+import { fetchAllRows, mergeEntityChange, Row } from './syncCore';
 
 const STORAGE_PREFIX = 'finanflow_data_';
 
@@ -347,6 +348,27 @@ function fromRow<T>(row: Record<string, any>): T {
   return out as T;
 }
 
+/**
+ * Counter shared by all tabs, bumped on every local save. Lets a download notice that
+ * something was edited while it was in progress.
+ */
+function revisionKey(userId: string) {
+  return `finanflow_revision_${userId}`;
+}
+
+function readRevision(userId: string): string {
+  return localStorage.getItem(revisionKey(userId)) || '0';
+}
+
+function bumpRevision(userId: string) {
+  try {
+    localStorage.setItem(revisionKey(userId), String(Number(readRevision(userId)) + 1));
+  } catch {}
+}
+
+const DELETE_BATCH = 100; // ids vão na URL
+const UPSERT_BATCH = 500;
+
 let flushChain: Promise<boolean> = Promise.resolve(true);
 
 /** Sends queued changes to Supabase. Resolves true when the queue is empty afterwards. */
@@ -375,9 +397,12 @@ async function doFlush(userId: string): Promise<boolean> {
           .upsert(toRow(userId, profile, PROFILE_COLUMNS), { onConflict: 'user_id', defaultToNull: false });
         if (error) throw error;
       }
-      const q = readQueue(userId);
-      delete q.profile;
-      writeQueue(userId, q);
+      // Edited again while uploading: stays queued for the next flush
+      if (localStorage.getItem(getLocalKey(userId, 'profile')) === raw) {
+        const q = readQueue(userId);
+        delete q.profile;
+        writeQueue(userId, q);
+      }
     } catch (err) {
       console.warn('[Sync] Falha ao enviar perfil:', err);
     }
@@ -388,19 +413,21 @@ async function doFlush(userId: string): Promise<boolean> {
     if (!ops) continue;
     const { table, columns } = ENTITY_TABLES[entity];
     try {
-      if (ops.delete.length > 0) {
-        const { error } = await supabase.from(table).delete().eq('user_id', userId).in('id', ops.delete);
+      for (let i = 0; i < ops.delete.length; i += DELETE_BATCH) {
+        const ids = ops.delete.slice(i, i + DELETE_BATCH);
+        const { error } = await supabase.from(table).delete().eq('user_id', userId).in('id', ids);
         if (error) throw error;
       }
+      const sentJson = new Map<string, string>();
       if (ops.upsert.length > 0) {
         const wanted = new Set(ops.upsert);
-        const rows = readLocalArray<Record<string, any>>(userId, entity)
-          .filter((item) => item && wanted.has(item.id))
-          .map((item) => toRow(userId, item, columns));
-        for (let i = 0; i < rows.length; i += 500) {
+        const items = readLocalArray<Row>(userId, entity).filter((item) => item && wanted.has(item.id));
+        for (const item of items) sentJson.set(item.id, JSON.stringify(item));
+        const rows = items.map((item) => toRow(userId, item, columns));
+        for (let i = 0; i < rows.length; i += UPSERT_BATCH) {
           const { error } = await supabase
             .from(table)
-            .upsert(rows.slice(i, i + 500), { onConflict: 'user_id,id', defaultToNull: false });
+            .upsert(rows.slice(i, i + UPSERT_BATCH), { onConflict: 'user_id,id', defaultToNull: false });
           if (error) throw error;
         }
       }
@@ -408,7 +435,9 @@ async function doFlush(userId: string): Promise<boolean> {
       const q = readQueue(userId);
       const current = q.entities[entity];
       if (current) {
-        const sentUp = new Set(ops.upsert);
+        // Rows edited again while uploading stay queued, otherwise the newer version would be lost
+        const localJson = new Map(readLocalArray<Row>(userId, entity).map((item) => [item.id, JSON.stringify(item)]));
+        const sentUp = new Set(ops.upsert.filter((id) => localJson.get(id) === sentJson.get(id)));
         const sentDel = new Set(ops.delete);
         const rest: PendingOps = {
           upsert: current.upsert.filter((id) => !sentUp.has(id)),
@@ -433,36 +462,75 @@ async function doFlush(userId: string): Promise<boolean> {
   return !hasPendingSync(userId);
 }
 
-export function saveLocalEntity<T>(userId: string, entityName: string, data: T): void {
-  const previous = Array.isArray(data) ? readLocalArray<any>(userId, entityName) : null;
+/**
+ * Saves a change and queues it for upload. `previous` is the list the change was made from: only
+ * what differs from it is applied, on top of what is stored now, so edits made meanwhile by
+ * another tab are kept. Returns the resulting list, which is what the screen must show.
+ */
+export function saveLocalEntity<T extends { id: string }>(
+  userId: string,
+  entity: EntityName,
+  next: T[],
+  previous: T[]
+): T[] {
+  const { merged, changed, removed } = mergeEntityChange(readLocalArray<T>(userId, entity), previous, next);
+  if (changed.length === 0 && removed.length === 0) return merged;
 
   try {
-    localStorage.setItem(getLocalKey(userId, entityName), JSON.stringify(data));
+    localStorage.setItem(getLocalKey(userId, entity), JSON.stringify(merged));
   } catch (err) {
-    console.error(`Failed to save ${entityName} locally:`, err);
+    console.error(`Failed to save ${entity} locally:`, err);
   }
+  bumpRevision(userId);
 
-  if (!isCloudUserId(userId)) return;
+  if (isCloudUserId(userId)) {
+    enqueue(userId, entity, changed, removed);
+    flushPendingSync(userId);
+  }
+  return merged;
+}
 
-  if (entityName === 'profile') {
+function saveLocalProfile(profile: Profile): void {
+  const userId = profile.user_id;
+  try {
+    localStorage.setItem(getLocalKey(userId, 'profile'), JSON.stringify(profile));
+  } catch (err) {
+    console.error('Failed to save profile locally:', err);
+  }
+  bumpRevision(userId);
+
+  if (isCloudUserId(userId)) {
     enqueue(userId, 'profile');
-  } else if (entityName in ENTITY_TABLES && Array.isArray(data) && previous) {
-    const prevById = new Map<string, string>();
-    for (const item of previous) if (item?.id) prevById.set(item.id, JSON.stringify(item));
-    const nextIds = new Set<string>();
-    const changed: string[] = [];
-    for (const item of data as any[]) {
-      if (!item?.id) continue;
-      nextIds.add(item.id);
-      if (prevById.get(item.id) !== JSON.stringify(item)) changed.push(item.id);
-    }
-    const removed = [...prevById.keys()].filter((id) => !nextIds.has(id));
-    enqueue(userId, entityName as EntityName, changed, removed);
-  } else {
-    return;
+    flushPendingSync(userId);
   }
+}
 
-  flushPendingSync(userId);
+/** Calls back when another tab changes this user's data. Returns the unsubscribe function. */
+export function onOtherTabChange(userId: string, callback: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const handleStorage = (e: StorageEvent) => {
+    if (!e.key?.startsWith(`${STORAGE_PREFIX}${userId}_`)) return;
+    clearTimeout(timer); // uma ação grava várias listas em sequência
+    timer = setTimeout(callback, 50);
+  };
+  window.addEventListener('storage', handleStorage);
+  return () => {
+    clearTimeout(timer);
+    window.removeEventListener('storage', handleStorage);
+  };
+}
+
+/** Older versions kept account passwords in plain text in this browser. */
+export function removeLegacyStoredPasswords(): void {
+  try {
+    const raw = localStorage.getItem('finanflow_registered_accounts');
+    if (!raw || !raw.includes('"password"')) return;
+    const accounts = JSON.parse(raw);
+    for (const account of Object.values<any>(accounts)) {
+      if (account && typeof account === 'object') delete account.password;
+    }
+    localStorage.setItem('finanflow_registered_accounts', JSON.stringify(accounts));
+  } catch {}
 }
 
 /**
@@ -538,29 +606,33 @@ export const DataRepository = {
 
       await flushPendingSync(userId);
 
-      const tables = ENTITY_NAMES.map((e) => ENTITY_TABLES[e].table);
-      const results = await Promise.all([
+      const revision = readRevision(userId);
+      const [profRes, ...entityRows] = await Promise.all([
         supabase.from('profiles').select('*').eq('user_id', userId).maybeSingle(),
-        ...tables.map((t) => supabase.from(t).select('*').eq('user_id', userId)),
+        ...ENTITY_NAMES.map((e) =>
+          fetchAllRows(supabase, ENTITY_TABLES[e].table, userId).catch((err) => {
+            if (OPTIONAL_CLOUD_ENTITIES.has(e) && isMissingTableError(err)) return null;
+            throw err;
+          })
+        ),
       ]);
-      const [profRes, ...entityRes] = results;
       if (profRes.error) throw profRes.error;
+
+      // Edited (here or in another tab) during the download: what came is already outdated.
+      // Keeps the local version; the next sync brings the rest.
+      if (readRevision(userId) !== revision) return loadLocalState(userId);
 
       const remote: Record<string, any[]> = {};
       const missingOptionalEntities = new Set<EntityName>();
-      for (let i = 0; i < ENTITY_NAMES.length; i += 1) {
-        const entityName = ENTITY_NAMES[i];
-        const res = entityRes[i];
-        if (res.error) {
-          if (OPTIONAL_CLOUD_ENTITIES.has(entityName) && isMissingTableError(res.error)) {
-            missingOptionalEntities.add(entityName);
-            remote[entityName] = local[entityName] as any[];
-            continue;
-          }
-          throw res.error;
+      ENTITY_NAMES.forEach((e, i) => {
+        const rows = entityRows[i];
+        if (rows) {
+          remote[e] = rows.map((r) => fromRow(r));
+        } else {
+          missingOptionalEntities.add(e);
+          remote[e] = local[e] as any[];
         }
-        remote[entityName] = ((res.data as any[]) || []).map((r) => fromRow(r));
-      }
+      });
       const remoteProfile = profRes.data ? fromRow<Partial<Profile>>(profRes.data as any) : null;
 
       if (firstMerge) {
@@ -603,7 +675,7 @@ export const DataRepository = {
           if (queued) await flushPendingSync(userId);
           if (!hasPendingSync(userId)) localStorage.setItem(migratedKey(userId), 'true');
           if (localIsRicher) {
-            return this._finish(userId, { ...local, ...pickEntities(remote) });
+            return this._finish(userId, { ...local, ...pickEntities(remote) }, revision);
           }
         }
       }
@@ -617,17 +689,18 @@ export const DataRepository = {
       };
       if (merged.categories.length === 0) merged.categories = local.categories;
 
-      return this._finish(userId, merged);
+      return this._finish(userId, merged, revision);
     } catch (err) {
       console.warn('[Sync] Supabase indisponível, usando cache local:', err);
-      return local;
+      return loadLocalState(userId);
     }
   },
 
   /** Keeps local edits that are still waiting to be uploaded, then caches the result. */
-  _finish(userId: string, state: AppDataState): AppDataState {
+  _finish(userId: string, state: AppDataState, revision: string): AppDataState {
     const queue = readQueue(userId);
     const fresh = loadLocalState(userId);
+    if (readRevision(userId) !== revision) return fresh;
     const result: AppDataState = { ...state };
     for (const e of Object.keys(queue.entities) as EntityName[]) {
       (result as any)[e] = fresh[e];
@@ -638,7 +711,7 @@ export const DataRepository = {
   },
 
   async saveProfile(profile: Profile): Promise<void> {
-    saveLocalEntity(profile.user_id, 'profile', profile);
+    saveLocalProfile(profile);
     try {
       if (profile.display_name && profile.display_name.trim()) {
         localStorage.setItem(`finanflow_display_name_${profile.user_id}`, profile.display_name.trim());
@@ -656,9 +729,7 @@ export const DataRepository = {
       updated = [tx, ...allTx];
     }
 
-    saveLocalEntity(userId, 'transactions', updated);
-
-    return updated;
+    return saveLocalEntity(userId, 'transactions', updated, allTx);
   },
 
   async saveTransactionsBatch(
@@ -668,15 +739,12 @@ export const DataRepository = {
   ): Promise<Transaction[]> {
     if (newTxs.length === 0) return allTx;
     const updated = [...newTxs, ...allTx];
-    saveLocalEntity(userId, 'transactions', updated);
-    return updated;
+    return saveLocalEntity(userId, 'transactions', updated, allTx);
   },
 
   async deleteTransaction(userId: string, txId: string, allTx: Transaction[]): Promise<Transaction[]> {
     const updated = allTx.filter((t) => t.id !== txId);
-    saveLocalEntity(userId, 'transactions', updated);
-
-    return updated;
+    return saveLocalEntity(userId, 'transactions', updated, allTx);
   },
 
   async saveCard(userId: string, card: CreditCard, allCards: CreditCard[]): Promise<CreditCard[]> {
@@ -689,8 +757,7 @@ export const DataRepository = {
       updated = [...allCards, card];
     }
 
-    saveLocalEntity(userId, 'creditCards', updated);
-    return updated;
+    return saveLocalEntity(userId, 'creditCards', updated, allCards);
   },
 
   async addCreditCardPurchase(params: {
@@ -745,13 +812,9 @@ export const DataRepository = {
     const updatedPurchases = [purchase, ...existingPurchases];
     const updatedInstallments = [...existingInstallments, ...newInstallments];
 
-    saveLocalEntity(userId, 'purchases', updatedPurchases);
-    saveLocalEntity(userId, 'installments', updatedInstallments);
-
-
     return {
-      purchases: updatedPurchases,
-      installments: updatedInstallments,
+      purchases: saveLocalEntity(userId, 'purchases', updatedPurchases, existingPurchases),
+      installments: saveLocalEntity(userId, 'installments', updatedInstallments, existingInstallments),
     };
   },
 
@@ -767,6 +830,7 @@ export const DataRepository = {
     notes?: string;
     existingPurchases: CreditCardPurchase[];
     existingInstallments: Installment[];
+    existingPayments: InvoicePayment[];
   }) {
     const {
       userId,
@@ -780,6 +844,7 @@ export const DataRepository = {
       notes,
       existingPurchases,
       existingInstallments,
+      existingPayments,
     } = params;
 
     const existingPurchase = existingPurchases.find((p) => p.id === purchaseId);
@@ -796,7 +861,17 @@ export const DataRepository = {
       created_at: existingPurchase?.created_at,
     };
 
-    const newInstallments = generateInstallments({
+    // Parcelas já pagas não são redistribuídas quando só mudam descrição, categoria ou observações
+    const currentInstallments = existingInstallments.filter((i) => i.purchase_id === purchaseId);
+    const keepsSchedule =
+      existingPurchase !== undefined &&
+      existingPurchase.card_id === card.id &&
+      existingPurchase.total_amount_cents === totalAmountCents &&
+      existingPurchase.purchase_date === purchaseDate &&
+      existingPurchase.installments_count === installmentsCount &&
+      currentInstallments.some((i) => i.is_liquidated);
+
+    const newInstallments = keepsSchedule ? currentInstallments : generateInstallments({
       purchaseId,
       userId,
       cardId: card.id,
@@ -809,15 +884,17 @@ export const DataRepository = {
 
     const updatedPurchases = existingPurchases.map((p) => (p.id === purchaseId ? updatedPurchase : p));
     const otherInstallments = existingInstallments.filter((i) => i.purchase_id !== purchaseId);
-    const updatedInstallments = [...otherInstallments, ...newInstallments];
-
-    saveLocalEntity(userId, 'purchases', updatedPurchases);
-    saveLocalEntity(userId, 'installments', updatedInstallments);
-
+    const updatedInstallments = keepsSchedule
+      ? existingInstallments
+      : restoreLiquidatedInstallments({
+          purchaseId,
+          installments: [...otherInstallments, ...newInstallments],
+          invoicePayments: existingPayments,
+        });
 
     return {
-      purchases: updatedPurchases,
-      installments: updatedInstallments,
+      purchases: saveLocalEntity(userId, 'purchases', updatedPurchases, existingPurchases),
+      installments: saveLocalEntity(userId, 'installments', updatedInstallments, existingInstallments),
     };
   },
 
@@ -832,13 +909,9 @@ export const DataRepository = {
     const updatedPurchases = existingPurchases.filter((p) => p.id !== purchaseId);
     const updatedInstallments = existingInstallments.filter((i) => i.purchase_id !== purchaseId);
 
-    saveLocalEntity(userId, 'purchases', updatedPurchases);
-    saveLocalEntity(userId, 'installments', updatedInstallments);
-
-
     return {
-      purchases: updatedPurchases,
-      installments: updatedInstallments,
+      purchases: saveLocalEntity(userId, 'purchases', updatedPurchases, existingPurchases),
+      installments: saveLocalEntity(userId, 'installments', updatedInstallments, existingInstallments),
     };
   },
 
@@ -852,8 +925,7 @@ export const DataRepository = {
       updated = [rule, ...allRules];
     }
 
-    saveLocalEntity(userId, 'recurringRules', updated);
-    return updated;
+    return saveLocalEntity(userId, 'recurringRules', updated, allRules);
   },
 
   async deleteRecurringRule(
@@ -866,10 +938,10 @@ export const DataRepository = {
     // Keep confirmed occurrences (which already resulted in transactions) and remove pending/dismissed
     const updatedOccs = allOccurrences.filter((o) => o.rule_id !== ruleId || o.status === 'confirmed');
 
-    saveLocalEntity(userId, 'recurringRules', updatedRules);
-    saveLocalEntity(userId, 'recurringOccurrences', updatedOccs);
-
-    return { rules: updatedRules, occurrences: updatedOccs };
+    return {
+      rules: saveLocalEntity(userId, 'recurringRules', updatedRules, allRules),
+      occurrences: saveLocalEntity(userId, 'recurringOccurrences', updatedOccs, allOccurrences),
+    };
   },
 
   async recordInvoicePayment(params: {
@@ -931,7 +1003,6 @@ export const DataRepository = {
         }
         return inst;
       });
-      saveLocalEntity(userId, 'installments', updatedInstallments);
     }
 
     // Record cash-flow reduction transaction for the bank account
@@ -953,16 +1024,11 @@ export const DataRepository = {
     const updatedPayments = [payment, ...existingPayments];
     const updatedTransactions = [txPayment, ...existingTransactions];
 
-    saveLocalEntity(userId, 'invoicePayments', updatedPayments);
-    saveLocalEntity(userId, 'invoices', updatedInvoices);
-    saveLocalEntity(userId, 'transactions', updatedTransactions);
-
-
     return {
-      payments: updatedPayments,
-      invoices: updatedInvoices,
-      installments: updatedInstallments,
-      transactions: updatedTransactions,
+      payments: saveLocalEntity(userId, 'invoicePayments', updatedPayments, existingPayments),
+      invoices: saveLocalEntity(userId, 'invoices', updatedInvoices, existingInvoices),
+      installments: saveLocalEntity(userId, 'installments', updatedInstallments, existingInstallments),
+      transactions: saveLocalEntity(userId, 'transactions', updatedTransactions, existingTransactions),
     };
   },
 
@@ -976,8 +1042,7 @@ export const DataRepository = {
       idx >= 0
         ? allInvestments.map((i) => (i.id === investment.id ? investment : i))
         : [investment, ...allInvestments];
-    saveLocalEntity(userId, 'investments', updated);
-    return updated;
+    return saveLocalEntity(userId, 'investments', updated, allInvestments);
   },
 
   async deleteInvestment(
@@ -988,9 +1053,10 @@ export const DataRepository = {
   ): Promise<{ investments: Investment[]; movements: InvestmentMovement[] }> {
     const updatedInvestments = allInvestments.filter((i) => i.id !== investmentId);
     const updatedMovements = allMovements.filter((m) => m.investment_id !== investmentId);
-    saveLocalEntity(userId, 'investments', updatedInvestments);
-    saveLocalEntity(userId, 'investmentMovements', updatedMovements);
-    return { investments: updatedInvestments, movements: updatedMovements };
+    return {
+      investments: saveLocalEntity(userId, 'investments', updatedInvestments, allInvestments),
+      movements: saveLocalEntity(userId, 'investmentMovements', updatedMovements, allMovements),
+    };
   },
 
   async saveInvestmentMovement(
@@ -1003,8 +1069,7 @@ export const DataRepository = {
       idx >= 0
         ? allMovements.map((m) => (m.id === movement.id ? movement : m))
         : [movement, ...allMovements];
-    saveLocalEntity(userId, 'investmentMovements', updated);
-    return updated;
+    return saveLocalEntity(userId, 'investmentMovements', updated, allMovements);
   },
 
   async deleteInvestmentMovement(
@@ -1013,7 +1078,6 @@ export const DataRepository = {
     allMovements: InvestmentMovement[]
   ): Promise<InvestmentMovement[]> {
     const updated = allMovements.filter((m) => m.id !== movementId);
-    saveLocalEntity(userId, 'investmentMovements', updated);
-    return updated;
+    return saveLocalEntity(userId, 'investmentMovements', updated, allMovements);
   },
 };

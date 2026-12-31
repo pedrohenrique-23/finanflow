@@ -28,7 +28,7 @@ import {
   deriveTransactionStatus,
   getTodayDateStr,
   fromCents,
-  toCents,
+  toCents, parseCurrencyInput,
 } from '../domain/finance';
 
 export type SortOption =
@@ -277,7 +277,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
     e.preventDefault();
     if (!payingInvoice) return;
 
-    const val = parseFloat(payAmountStr.replace(',', '.'));
+    const val = parseCurrencyInput(payAmountStr);
     if (isNaN(val) || val <= 0) {
       setPayError('Informe um valor de pagamento válido maior que zero.');
       return;

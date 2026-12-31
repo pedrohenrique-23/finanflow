@@ -29,6 +29,22 @@ export function toCents(amount: number): number {
 }
 
 /**
+ * Lê um valor digitado em reais, aceitando o formato brasileiro e o de campos numéricos.
+ * "1.234,56" -> 1234.56, "1234.56" -> 1234.56, "1.234" -> 1234. Retorna NaN se for inválido.
+ */
+export function parseCurrencyInput(input: string): number {
+  const text = input.replace(/R\$|\s/g, '');
+  if (!text) return NaN;
+  if (text.includes(',')) {
+    // Vírgula é o decimal; pontos só valem como separador de milhar
+    if (!/^-?(\d+|\d{1,3}(\.\d{3})+)?,\d*$/.test(text)) return NaN;
+    return Number(text.replace(/\./g, '').replace(',', '.'));
+  }
+  if (/^-?\d{1,3}(\.\d{3})+$/.test(text)) return Number(text.replace(/\./g, ''));
+  return Number(text);
+}
+
+/**
  * Converts integer cents back to float amount for display or chart axes.
  */
 export function fromCents(cents: number): number {
@@ -114,26 +130,30 @@ export function deriveTransactionStatus(
 }
 
 /**
- * Rule for determining the credit card invoice cycle:
- * Given a purchase date (YYYY-MM-DD) and the card's closing_day:
- * - If purchase day >= closing_day: purchase closes in the subsequent month's invoice.
- * - If purchase day < closing_day: purchase closes in the current month's invoice.
- * Example: closing_day = 20
- * Purchase on 15/04 -> Cycle 2026-04 (due in 2026-04 or 2026-05 according to due_day)
- * Purchase on 20/04 -> Closes on next cycle -> Cycle 2026-05
- * Purchase on 25/04 -> Closes on next cycle -> Cycle 2026-05
+ * Rule for determining the credit card invoice cycle, identified by the month the invoice is DUE:
+ * - If purchase day >= closing_day: purchase goes to the next closing.
+ * - If due_day <= closing_day, the invoice is due in the month after it closes.
+ * Example: closing_day = 20, due_day = 28
+ * Purchase on 15/04 -> Cycle 2026-04 (due 28/04)
+ * Purchase on 20/04 -> Cycle 2026-05 (due 28/05)
+ * Example: closing_day = 28, due_day = 5
+ * Purchase on 10/04 -> closes 28/04, Cycle 2026-05 (due 05/05)
  */
-export function determineFirstInvoiceCycle(purchaseDateStr: string, closingDay: number): string {
-  const [yearStr, monthStr, dayStr] = purchaseDateStr.split('-');
-  const year = parseInt(yearStr, 10);
-  const month = parseInt(monthStr, 10);
-  const day = parseInt(dayStr, 10);
+export function determineFirstInvoiceCycle(purchaseDateStr: string, closingDay: number, dueDay?: number): string {
+  const purchaseMonth = purchaseDateStr.substring(0, 7);
+  const day = parseInt(purchaseDateStr.substring(8, 10), 10);
 
-  const baseYearMonth = `${year}-${String(month).padStart(2, '0')}`;
-  if (day >= closingDay) {
-    return addMonthsToYearMonth(baseYearMonth, 1);
-  }
-  return baseYearMonth;
+  const monthsToClose = day >= closingDay ? 1 : 0;
+  const monthsToDue = dueDay !== undefined && dueDay <= closingDay ? 1 : 0;
+  return addMonthsToYearMonth(purchaseMonth, monthsToClose + monthsToDue);
+}
+
+/**
+ * Closing date of the invoice due in the given yearMonth.
+ */
+export function calculateClosingDateForCycle(yearMonth: string, closingDay: number, dueDay: number): string {
+  const closingMonth = dueDay <= closingDay ? addMonthsToYearMonth(yearMonth, -1) : yearMonth;
+  return calculateDueDateForCycle(closingMonth, closingDay);
 }
 
 /**
@@ -185,7 +205,7 @@ export function generateInstallments(params: {
   const baseAmount = Math.floor(totalAmountCents / installmentsCount);
   const remainder = totalAmountCents % installmentsCount;
 
-  const firstCycle = determineFirstInvoiceCycle(purchaseDate, closingDay);
+  const firstCycle = determineFirstInvoiceCycle(purchaseDate, closingDay, dueDay);
   const installments: Installment[] = [];
 
   for (let i = 0; i < installmentsCount; i++) {
@@ -210,6 +230,193 @@ export function generateInstallments(params: {
   }
 
   return installments;
+}
+
+/** Id of the invoice of a card in a given month. Payments point to it through invoice_id. */
+export function getInvoiceId(cardId: string, yearMonth: string): string {
+  return `inv_${cardId}_${yearMonth}`;
+}
+
+/**
+ * Builds invoices from installments. A payment belongs to the invoice in its invoice_id,
+ * no matter the month in which it was made (early or late payments).
+ */
+export function deriveInvoices(params: {
+  userId: string;
+  installments: Installment[];
+  creditCards: CreditCard[];
+  invoicePayments: InvoicePayment[];
+}): Invoice[] {
+  const { userId, installments, creditCards, invoicePayments } = params;
+
+  const cardById = new Map(creditCards.map((c) => [c.id, c]));
+  const paidByInvoice = new Map<string, number>();
+  for (const p of invoicePayments) {
+    // Old payments may not have invoice_id: they belong to the month they were paid in
+    const invoiceId = p.invoice_id || getInvoiceId(p.card_id, p.payment_date.substring(0, 7));
+    paidByInvoice.set(invoiceId, (paidByInvoice.get(invoiceId) || 0) + p.amount_cents);
+  }
+
+  const invoiceMap = new Map<string, Invoice>();
+  for (const inst of installments) {
+    const card = cardById.get(inst.card_id);
+    if (!card && creditCards.length > 0) continue; // parcela órfã de cartão removido
+    const id = getInvoiceId(inst.card_id, inst.cycle_year_month);
+    const existing = invoiceMap.get(id);
+    if (existing) {
+      existing.total_amount_cents += inst.amount_cents;
+      continue;
+    }
+    invoiceMap.set(id, {
+      id,
+      user_id: userId,
+      card_id: inst.card_id,
+      year_month: inst.cycle_year_month,
+      closing_date: calculateClosingDateForCycle(inst.cycle_year_month, card?.closing_day ?? 20, card?.due_day ?? 28),
+      due_date: inst.due_date,
+      total_amount_cents: inst.amount_cents,
+      paid_amount_cents: paidByInvoice.get(id) || 0,
+      status: 'open',
+    });
+  }
+
+  for (const inv of invoiceMap.values()) {
+    if (inv.total_amount_cents > 0 && inv.paid_amount_cents >= inv.total_amount_cents) inv.status = 'paid';
+    else if (inv.paid_amount_cents > 0) inv.status = 'partially_paid';
+  }
+  return Array.from(invoiceMap.values());
+}
+
+export interface CycleFixPlan {
+  card: CreditCard;
+  /** Purchases saved one invoice too early, with the invoice of the first installment before and after. */
+  purchases: { purchase: CreditCardPurchase; fromYearMonth: string; toYearMonth: string }[];
+  /** Invoices whose payments must move together with the purchases. */
+  paidInvoiceIds: string[];
+  /** A paid invoice mixes wrong and right purchases: its payment cannot be assigned safely. */
+  isBlocked: boolean;
+}
+
+interface CycleFixData {
+  creditCards: CreditCard[];
+  purchases: CreditCardPurchase[];
+  installments: Installment[];
+  invoicePayments: InvoicePayment[];
+}
+
+/**
+ * Finds purchases saved by the old rule, which ignored due_day and placed the purchase in the
+ * closing month even when the card is due only in the next one (due_day <= closing_day).
+ * Purchases that do not match exactly what the old rule produced are left alone.
+ */
+export function planInvoiceCycleFix(data: CycleFixData): CycleFixPlan[] {
+  const { creditCards, purchases, installments, invoicePayments } = data;
+  const plans: CycleFixPlan[] = [];
+
+  for (const card of creditCards) {
+    if (card.due_day > card.closing_day) continue;
+    const cardInstallments = installments.filter((i) => i.card_id === card.id);
+
+    const wrong: CycleFixPlan['purchases'] = [];
+    for (const purchase of purchases) {
+      if (purchase.card_id !== card.id) continue;
+      const own = cardInstallments.filter((i) => i.purchase_id === purchase.id);
+      const oldFirstCycle = determineFirstInvoiceCycle(purchase.purchase_date, card.closing_day);
+      const followsOldRule =
+        own.length > 0 &&
+        own.every(
+          (i) =>
+            i.cycle_year_month === addMonthsToYearMonth(oldFirstCycle, i.installment_number - 1) &&
+            i.due_date === calculateDueDateForCycle(i.cycle_year_month, card.due_day)
+        );
+      if (followsOldRule) {
+        wrong.push({ purchase, fromYearMonth: oldFirstCycle, toYearMonth: addMonthsToYearMonth(oldFirstCycle, 1) });
+      }
+    }
+    if (wrong.length === 0) continue;
+
+    const wrongIds = new Set(wrong.map((w) => w.purchase.id));
+    const paidInvoiceIds: string[] = [];
+    let isBlocked = false;
+    for (const id of new Set(invoicePayments.filter((p) => p.card_id === card.id).map((p) => p.invoice_id))) {
+      const inInvoice = cardInstallments.filter((i) => getInvoiceId(card.id, i.cycle_year_month) === id);
+      const wrongCount = inInvoice.filter((i) => wrongIds.has(i.purchase_id)).length;
+      if (wrongCount === 0) continue;
+      if (wrongCount < inInvoice.length) isBlocked = true;
+      paidInvoiceIds.push(id);
+    }
+
+    plans.push({ card, purchases: wrong, paidInvoiceIds, isBlocked });
+  }
+
+  return plans;
+}
+
+/**
+ * Moves the planned purchases of the chosen cards one invoice ahead. Payments and their mirror
+ * transactions move along, so paid invoices stay paid and the current balance does not change.
+ */
+export function applyInvoiceCycleFix(
+  data: CycleFixData & { transactions: Transaction[]; cardIds: string[] }
+): { installments: Installment[]; invoicePayments: InvoicePayment[]; transactions: Transaction[] } {
+  let { installments, invoicePayments, transactions } = data;
+
+  for (const plan of planInvoiceCycleFix(data)) {
+    const { card } = plan;
+    if (plan.isBlocked || !data.cardIds.includes(card.id)) continue;
+
+    const purchaseIds = new Set(plan.purchases.map((p) => p.purchase.id));
+    installments = installments.map((i) => {
+      if (!purchaseIds.has(i.purchase_id)) return i;
+      const cycle = addMonthsToYearMonth(i.cycle_year_month, 1);
+      return { ...i, cycle_year_month: cycle, due_date: calculateDueDateForCycle(cycle, card.due_day) };
+    });
+
+    const moved = new Map(
+      plan.paidInvoiceIds.map((id) => {
+        const from = id.slice(-7);
+        const to = addMonthsToYearMonth(from, 1);
+        return [id, { from, to, newId: getInvoiceId(card.id, to) }];
+      })
+    );
+    invoicePayments = invoicePayments.map((p) => {
+      const move = moved.get(p.invoice_id);
+      return move ? { ...p, invoice_id: move.newId } : p;
+    });
+    transactions = transactions.map((tx) => {
+      const move = tx.is_invoice_payment && tx.origin_id ? moved.get(tx.origin_id) : undefined;
+      if (!move) return tx;
+      return {
+        ...tx,
+        origin_id: move.newId,
+        description: tx.description.replace(`(${move.from})`, `(${move.to})`),
+      };
+    });
+  }
+
+  return { installments, invoicePayments, transactions };
+}
+
+/**
+ * After a purchase is edited its installments are regenerated as open. Marks again as liquidated
+ * the ones whose invoice is still fully covered by payments, so they do not use the limit twice.
+ */
+export function restoreLiquidatedInstallments(params: {
+  purchaseId: string;
+  installments: Installment[];
+  invoicePayments: InvoicePayment[];
+}): Installment[] {
+  const { purchaseId, installments, invoicePayments } = params;
+  const paidIds = new Set(
+    deriveInvoices({ userId: '', installments, creditCards: [], invoicePayments })
+      .filter((inv) => inv.status === 'paid')
+      .map((inv) => inv.id)
+  );
+  return installments.map((inst) =>
+    inst.purchase_id === purchaseId && paidIds.has(getInvoiceId(inst.card_id, inst.cycle_year_month))
+      ? { ...inst, is_liquidated: true }
+      : inst
+  );
 }
 
 /**
@@ -288,9 +495,9 @@ export function calculateCurrentBalance(params: {
 
 /**
  * Calculates projected balance at the end of a given month:
- * Current balance + Expected pending revenues in the month
- * - Expected pending cash/account expenses in the month
- * - Unpaid invoice amounts due in the month
+ * Current balance + pending revenues due up to that month
+ * - Pending cash/account expenses due up to that month (including overdue ones)
+ * - Unpaid invoice amounts due up to that month
  */
 export function calculateProjectedBalance(params: {
   currentBalanceCents: number;
@@ -302,10 +509,9 @@ export function calculateProjectedBalance(params: {
 
   let projected = currentBalanceCents;
 
-  // Add pending revenues for this month
   for (const tx of pendingTransactions) {
     const txYearMonth = (tx.due_date || tx.date).substring(0, 7);
-    if (txYearMonth !== yearMonth) continue;
+    if (txYearMonth > yearMonth) continue;
 
     if (tx.type === 'income') {
       projected += tx.amount_cents;
@@ -314,14 +520,51 @@ export function calculateProjectedBalance(params: {
     }
   }
 
-  // Deduct pending invoice payments due in this month
+  // Deduct what is still owed on invoices due up to this month
   for (const inv of pendingInvoices) {
-    if (inv.year_month !== yearMonth) continue;
+    if (inv.year_month > yearMonth) continue;
     const unpaidCents = Math.max(0, inv.total_amount_cents - inv.paid_amount_cents);
     projected -= unpaidCents;
   }
 
   return projected;
+}
+
+/**
+ * Spending per category in a month: paid cash/account expenses + card installments of the month,
+ * each one in the category of its purchase.
+ */
+export function calculateCategorySpending(params: {
+  yearMonth: string;
+  transactions: Transaction[];
+  installments: Installment[];
+  purchases: CreditCardPurchase[];
+}): Map<string, number> {
+  const { yearMonth, transactions, installments, purchases } = params;
+  const spending = new Map<string, number>();
+  const add = (categoryId: string, cents: number) =>
+    spending.set(categoryId, (spending.get(categoryId) || 0) + cents);
+
+  for (const tx of transactions) {
+    if (
+      tx.type === 'expense' &&
+      tx.status === 'completed' &&
+      tx.payment_method !== 'credit_card' &&
+      !tx.is_invoice_payment &&
+      (tx.date || tx.due_date)?.startsWith(yearMonth)
+    ) {
+      add(tx.category_id, tx.amount_cents);
+    }
+  }
+
+  const categoryByPurchase = new Map(purchases.map((p) => [p.id, p.category_id]));
+  for (const inst of installments) {
+    if (inst.cycle_year_month !== yearMonth) continue;
+    const categoryId = categoryByPurchase.get(inst.purchase_id);
+    if (categoryId) add(categoryId, inst.amount_cents);
+  }
+
+  return spending;
 }
 
 /**
@@ -343,6 +586,23 @@ export function calculateBudgetStatus(spentCents: number, limitCents: number) {
     remainingCents,
     status,
   };
+}
+
+/**
+ * Unpaid cash/account expenses of a month, plus the ones overdue from previous months.
+ */
+export function getOpenBills(
+  transactions: Transaction[],
+  yearMonth: string,
+  referenceDateStr = getTodayDateStr()
+): Transaction[] {
+  return transactions.filter((tx) => {
+    if (tx.type !== 'expense' || tx.status !== 'pending') return false;
+    if (tx.payment_method === 'credit_card' || tx.is_invoice_payment) return false;
+    if ((tx.date || tx.due_date)?.startsWith(yearMonth)) return true;
+    const dueDate = tx.due_date || tx.date;
+    return dueDate < `${yearMonth}-01` && deriveTransactionStatus(tx, referenceDateStr) === 'overdue';
+  });
 }
 
 /**
@@ -396,16 +656,11 @@ export function calculateMonthlyMetrics(params: {
   let pendingExpenseCents = 0;
   let overdueExpenseCents = 0;
 
-  for (const tx of monthTransactions) {
-    if (tx.type === 'expense' && tx.payment_method !== 'credit_card' && !tx.is_invoice_payment) {
-      if (tx.status === 'pending') {
-        const derived = deriveTransactionStatus(tx, referenceDateStr);
-        if (derived === 'overdue') {
-          overdueExpenseCents += tx.amount_cents;
-        } else {
-          pendingExpenseCents += tx.amount_cents;
-        }
-      }
+  for (const tx of getOpenBills(transactions, yearMonth, referenceDateStr)) {
+    if (deriveTransactionStatus(tx, referenceDateStr) === 'overdue') {
+      overdueExpenseCents += tx.amount_cents;
+    } else {
+      pendingExpenseCents += tx.amount_cents;
     }
   }
 
@@ -417,14 +672,13 @@ export function calculateMonthlyMetrics(params: {
   const monthInvoicePayments = invoicePayments.filter((p) => p.payment_date.startsWith(yearMonth));
   const invoicePaymentsCents = monthInvoicePayments.reduce((sum, p) => sum + p.amount_cents, 0);
 
-  // 8. Pending invoices for projected balance
-  const monthInvoices = invoices.filter((inv) => inv.year_month === yearMonth);
+  // 8. Projected balance
   const pendingTransactions = transactions.filter((tx) => tx.status === 'pending');
 
   const projectedBalanceCents = calculateProjectedBalance({
     currentBalanceCents,
     pendingTransactions,
-    pendingInvoices: monthInvoices,
+    pendingInvoices: invoices,
     yearMonth,
   });
 
@@ -468,108 +722,98 @@ export function isRecurrenceAlreadyConfirmed(
   );
 }
 
-/**
- * Builds the transaction and occurrence records when confirming a recurring rule for a month.
- * Confirming validates only the occurrence and its amount; the resulting transaction enters
- * the ledger as 'pending' so the user explicitly marks it as paid/received when settled.
- */
-export function buildConfirmedRecurringTransaction(params: {
-  rule: RecurringRule;
-  yearMonth: string;
-  userId: string;
-  customAmountCents?: number;
-}): { transaction: Transaction; occurrence: RecurringOccurrence } {
-  const { rule, yearMonth, userId, customAmountCents } = params;
-  const amount = customAmountCents ?? rule.amount_cents;
-  const expectedDay = String(Math.min(rule.day_of_month, 28)).padStart(2, '0');
-  const txDate = `${yearMonth}-${expectedDay}`;
-
-  const transaction: Transaction = {
-    id: `tx_rec_${rule.id}_${yearMonth}`,
-    user_id: userId,
-    description: rule.description,
-    amount_cents: amount,
-    type: rule.type,
-    category_id: rule.category_id,
-    date: txDate,
-    due_date: txDate,
-    status: 'pending',
-    payment_method: 'account',
-    is_recurring: true,
-    recurring_rule_id: rule.id,
-  };
-
-  const occurrence: RecurringOccurrence = {
-    id: `${rule.id}_${yearMonth}`,
-    user_id: userId,
-    rule_id: rule.id,
-    year_month: yearMonth,
-    expected_date: txDate,
-    amount_cents: amount,
-    status: 'confirmed',
-    transaction_id: transaction.id,
-  };
-
-  return { transaction, occurrence };
+export interface ExpectedOccurrence {
+  id: string;
+  date: string; // YYYY-MM-DD
 }
 
 /**
- * Derives exactly one Invoice per (card_id, cycle_year_month) from installments,
- * ignoring orphaned installments whose card does not exist when cards are loaded,
- * and matching payments by invoice_id first (with cycle-date fallback for legacy payments).
+ * Occurrences a rule should produce in a month, respecting pause, start, end and frequency:
+ * - monthly: once a month on day_of_month.
+ * - yearly: only in the month of start_date, on day_of_month.
+ * - weekly: every 7 days counting from start_date (one id per date).
  */
-export function deriveInvoicesFromInstallments(params: {
-  installments: Installment[];
-  creditCards: CreditCard[];
-  invoicePayments: InvoicePayment[];
-  userId: string;
-}): Invoice[] {
-  const { installments, creditCards, invoicePayments, userId } = params;
-  const cardById = new Map<string, CreditCard>(creditCards.map((c) => [c.id, c]));
-  const hasLoadedCards = creditCards.length > 0;
-  const invoiceMap = new Map<string, Invoice>();
+export function getExpectedOccurrences(rule: RecurringRule, yearMonth: string): ExpectedOccurrence[] {
+  if (!rule.is_active) return [];
 
-  for (const inst of installments) {
-    const card = cardById.get(inst.card_id);
-    if (hasLoadedCards && !card) {
-      // Skip orphaned installments belonging to deleted/removed cards
-      continue;
+  if (rule.frequency === 'weekly') {
+    const [year, month] = yearMonth.split('-').map(Number);
+    const lastDay = new Date(year, month, 0).getDate();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const start = Date.parse(`${rule.start_date}T00:00:00Z`);
+    const result: ExpectedOccurrence[] = [];
+    for (let day = 1; day <= lastDay; day++) {
+      const date = `${yearMonth}-${String(day).padStart(2, '0')}`;
+      const daysSinceStart = (Date.parse(`${date}T00:00:00Z`) - start) / DAY_MS;
+      if (daysSinceStart < 0 || daysSinceStart % 7 !== 0) continue;
+      if (rule.end_date && date > rule.end_date) continue;
+      result.push({ id: `${rule.id}_${date}`, date });
     }
-
-    const key = `${inst.card_id}_${inst.cycle_year_month}`;
-    const existing = invoiceMap.get(key);
-
-    if (!existing) {
-      const invoiceId = `inv_${key}`;
-      const paidPayments = invoicePayments.filter(
-        (p) =>
-          p.invoice_id === invoiceId ||
-          (!p.invoice_id && p.card_id === inst.card_id && p.payment_date.startsWith(inst.cycle_year_month))
-      );
-      const paidAmountCents = paidPayments.reduce((s, p) => s + p.amount_cents, 0);
-      const closingDate = calculateDueDateForCycle(inst.cycle_year_month, card?.closing_day || 20);
-      const dueDate = inst.due_date;
-      const total = inst.amount_cents;
-      const isPaid = paidAmountCents >= total && total > 0;
-
-      invoiceMap.set(key, {
-        id: invoiceId,
-        user_id: userId,
-        card_id: inst.card_id,
-        year_month: inst.cycle_year_month,
-        closing_date: closingDate,
-        due_date: dueDate,
-        total_amount_cents: total,
-        paid_amount_cents: paidAmountCents,
-        status: isPaid ? 'paid' : paidAmountCents > 0 ? 'partially_paid' : 'open',
-      });
-    } else {
-      existing.total_amount_cents += inst.amount_cents;
-      const isPaid = existing.paid_amount_cents >= existing.total_amount_cents && existing.total_amount_cents > 0;
-      existing.status = isPaid ? 'paid' : existing.paid_amount_cents > 0 ? 'partially_paid' : 'open';
-    }
+    return result;
   }
 
-  return Array.from(invoiceMap.values());
+  // The start month counts as a whole, so a bill due earlier this month can still be confirmed
+  if (yearMonth < rule.start_date.substring(0, 7)) return [];
+  const date = calculateDueDateForCycle(yearMonth, rule.day_of_month);
+  if (rule.end_date && date > rule.end_date) return [];
+  if (rule.frequency === 'yearly' && yearMonth.substring(5) !== rule.start_date.substring(5, 7)) return [];
+  return [{ id: `${rule.id}_${yearMonth}`, date }];
 }
 
+export interface OccurrenceConfirmation {
+  occurrenceId: string;
+  ruleId: string;
+  date: string;
+  amountCents: number;
+}
+
+/**
+ * Confirms several occurrences at once, creating one transaction for each.
+ * Items already confirmed are skipped, so repeating the call never duplicates transactions.
+ */
+export function confirmOccurrences(params: {
+  userId: string;
+  items: OccurrenceConfirmation[];
+  rules: RecurringRule[];
+  transactions: Transaction[];
+  occurrences: RecurringOccurrence[];
+}): { transactions: Transaction[]; occurrences: RecurringOccurrence[] } {
+  const { userId, items, rules } = params;
+  let { transactions, occurrences } = params;
+
+  for (const item of items) {
+    const rule = rules.find((r) => r.id === item.ruleId);
+    if (!rule) continue;
+    if (occurrences.some((o) => o.id === item.occurrenceId && o.status === 'confirmed')) continue;
+
+    const txId = `tx_rec_${item.occurrenceId}`;
+    const tx: Transaction = {
+      id: txId,
+      user_id: userId,
+      description: rule.description,
+      amount_cents: item.amountCents,
+      type: rule.type,
+      category_id: rule.category_id,
+      date: item.date,
+      due_date: item.date,
+      status: 'pending', // o usuário marca como paga ou recebida no extrato
+      payment_method: 'account',
+      is_recurring: true,
+      recurring_rule_id: rule.id,
+    };
+    const occurrence: RecurringOccurrence = {
+      id: item.occurrenceId,
+      user_id: userId,
+      rule_id: rule.id,
+      year_month: item.date.substring(0, 7),
+      expected_date: item.date,
+      amount_cents: item.amountCents,
+      status: 'confirmed',
+      transaction_id: txId,
+    };
+    transactions = [tx, ...transactions.filter((t) => t.id !== txId)];
+    occurrences = [...occurrences.filter((o) => o.id !== item.occurrenceId), occurrence];
+  }
+
+  return { transactions, occurrences };
+}

@@ -19,26 +19,32 @@ import {
 import { applyMovementToInvestment } from '../domain/investments';
 import {
   addMonthsToYearMonth,
-  buildConfirmedRecurringTransaction,
+  applyInvoiceCycleFix as computeInvoiceCycleFix,
   calculateMonthlyMetrics,
-  deriveInvoicesFromInstallments,
+  confirmOccurrences,
+  deriveInvoices,
+  OccurrenceConfirmation,
   deriveTransactionStatus,
   formatCurrencyBRL,
   getTodayDateStr,
   toCents,
 } from '../domain/finance';
 import {
+  AppDataState,
   DataRepository,
   loadLocalState,
   saveLocalEntity,
   adoptLegacyLocalData,
   flushPendingSync,
+  onOtherTabChange,
+  removeLegacyStoredPasswords,
   isCloudUserId,
 } from '../services/dataRepository';
 import { getSupabaseClient, getSupabaseCredentials } from '../services/supabase';
 import {
   INACTIVITY_CHECK_INTERVAL_MS,
   SESSION_EXPIRED_MESSAGE,
+  SESSION_USER_KEY,
   clearSessionStorage,
   getLastActivityTimestamp,
   isSessionInactive,
@@ -115,14 +121,15 @@ interface AppContextType {
   }) => Promise<void>;
   deletePurchase: (purchaseId: string) => Promise<void>;
   payInvoice: (invoice: Invoice, amountCents: number, paymentDate: string, notes?: string) => Promise<void>;
+  applyInvoiceCycleFix: (cardIds: string[]) => Promise<void>;
   addCategory: (cat: Omit<Category, 'id' | 'user_id' | 'is_default' | 'is_archived'>) => Promise<void>;
   updateCategory: (cat: Category) => Promise<void>;
   archiveCategory: (catId: string, replacementCatId?: string) => Promise<void>;
   addRecurringRule: (rule: Omit<RecurringRule, 'id' | 'user_id'>) => Promise<void>;
   updateRecurringRule: (rule: RecurringRule) => Promise<void>;
   deleteRecurringRule: (ruleId: string) => Promise<void>;
-  confirmRecurringOccurrence: (ruleId: string, yearMonth: string, amountCents?: number) => Promise<void>;
-  dismissRecurringOccurrence: (ruleId: string, yearMonth: string) => Promise<void>;
+  confirmRecurringOccurrences: (items: OccurrenceConfirmation[]) => Promise<void>;
+  dismissRecurringOccurrence: (item: OccurrenceConfirmation) => Promise<void>;
   saveBudget: (categoryId: string, yearMonth: string, limitCents: number) => Promise<void>;
   copyPreviousMonthBudgets: (currentYm: string) => Promise<number>;
   addInvestment: (
@@ -243,6 +250,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return false;
   });
 
+  useEffect(removeLegacyStoredPasswords, []);
+
   // Apply theme to DOM
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -275,12 +284,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => sub.subscription.unsubscribe();
   }, [user?.id, initialSessionState.expired]);
 
+  const isCurrentUser = (userId: string): boolean => {
+    try {
+      return JSON.parse(window.sessionStorage.getItem(SESSION_USER_KEY) || 'null')?.id === userId;
+    } catch {
+      return false;
+    }
+  };
+
   // Load all data for current user
   const reloadAllData = async (target: AuthUser | null = user) => {
     if (!target) return;
     const user = target;
     const data = await DataRepository.loadAll(user.id, user.email);
+    if (!isCurrentUser(user.id)) return; // saiu ou trocou de conta durante a busca
+    showData(user, data);
+  };
 
+  const showData = (user: AuthUser, data: AppDataState) => {
     if (data.profile.onboarding_completed || localStorage.getItem(`finanflow_onboarding_completed_${user.id}`) === 'true') {
       setHasCompletedOnboarding(true);
     }
@@ -339,7 +360,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       reloadAllData();
     }, 30000);
 
+    const unsubscribeTabs = onOtherTabChange(user.id, () => {
+      if (isCurrentUser(user.id)) showData(user, loadLocalState(user.id));
+    });
+
     return () => {
+      unsubscribeTabs();
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('online', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
@@ -348,14 +374,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [user?.id, user?.email]);
 
   // Derive Invoice records from Installments
-  const derivedInvoices = useMemo(() => {
-    return deriveInvoicesFromInstallments({
-      installments,
-      creditCards,
-      invoicePayments,
-      userId: user?.id || 'demo',
-    });
-  }, [installments, creditCards, invoicePayments, user?.id]);
+  const derivedInvoices = useMemo(
+    () => deriveInvoices({ userId: user?.id || 'demo', installments, creditCards, invoicePayments }),
+    [installments, creditCards, invoicePayments, user?.id]
+  );
 
   // Compute metrics for the selected month
   const metrics = useMemo(() => {
@@ -818,6 +840,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notes: params.notes,
       existingPurchases: purchases,
       existingInstallments: installments,
+      existingPayments: invoicePayments,
     });
 
     setPurchases(res.purchases);
@@ -857,6 +880,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTransactions(res.transactions);
   };
 
+  const applyInvoiceCycleFix = async (cardIds: string[]) => {
+    if (!user) return;
+    const res = computeInvoiceCycleFix({
+      cardIds,
+      creditCards,
+      purchases,
+      installments,
+      invoicePayments,
+      transactions,
+    });
+
+    setInstallments(saveLocalEntity(user.id, 'installments', res.installments, installments));
+    setInvoicePayments(saveLocalEntity(user.id, 'invoicePayments', res.invoicePayments, invoicePayments));
+    setTransactions(saveLocalEntity(user.id, 'transactions', res.transactions, transactions));
+  };
+
   const addCategory = async (catData: Omit<Category, 'id' | 'user_id' | 'is_default' | 'is_archived'>) => {
     if (!user) return;
     const newCat: Category = {
@@ -867,29 +906,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       is_archived: false,
     };
     const updated = [...categories, newCat];
-    setCategories(updated);
-    saveLocalEntity(user.id, 'categories', updated);
+    setCategories(saveLocalEntity(user.id, 'categories', updated, categories));
   };
 
   const updateCategory = async (cat: Category) => {
     if (!user) return;
     const updated = categories.map((c) => (c.id === cat.id ? cat : c));
-    setCategories(updated);
-    saveLocalEntity(user.id, 'categories', updated);
+    setCategories(saveLocalEntity(user.id, 'categories', updated, categories));
   };
 
   const archiveCategory = async (catId: string, replacementCatId?: string) => {
     if (!user) return;
     const updatedCats = categories.map((c) => (c.id === catId ? { ...c, is_archived: true } : c));
-    setCategories(updatedCats);
-    saveLocalEntity(user.id, 'categories', updatedCats);
+    setCategories(saveLocalEntity(user.id, 'categories', updatedCats, categories));
 
     if (replacementCatId) {
       const updatedTxs = transactions.map((t) =>
         t.category_id === catId ? { ...t, category_id: replacementCatId } : t
       );
-      setTransactions(updatedTxs);
-      saveLocalEntity(user.id, 'transactions', updatedTxs);
+      setTransactions(saveLocalEntity(user.id, 'transactions', updatedTxs, transactions));
+
+      const updatedPurchases = purchases.map((p) =>
+        p.category_id === catId ? { ...p, category_id: replacementCatId } : p
+      );
+      setPurchases(saveLocalEntity(user.id, 'purchases', updatedPurchases, purchases));
     }
   };
 
@@ -917,59 +957,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setRecurringOccurrences(res.occurrences);
   };
 
-  const confirmRecurringOccurrence = async (ruleId: string, yearMonth: string, customAmountCents?: number) => {
-    if (!user) return;
-    const rule = recurringRules.find((r) => r.id === ruleId);
-    if (!rule) return;
-
-    // Idempotency check: avoid double confirmation for same month
-    const existing = recurringOccurrences.find(
-      (occ) => occ.rule_id === ruleId && occ.year_month === yearMonth && occ.status === 'confirmed'
-    );
-    if (existing) {
-      return; // Already confirmed
-    }
-
-    const { transaction: newTx, occurrence: newOcc } = buildConfirmedRecurringTransaction({
-      rule,
-      yearMonth,
+  // Confirma todas de uma vez: chamadas em sequência leriam o mesmo estado e apagariam as anteriores
+  const confirmRecurringOccurrences = async (items: OccurrenceConfirmation[]) => {
+    if (!user || items.length === 0) return;
+    const res = confirmOccurrences({
       userId: user.id,
-      customAmountCents,
+      items,
+      rules: recurringRules,
+      transactions,
+      occurrences: recurringOccurrences,
     });
 
-    const updatedTxs = [newTx, ...transactions];
-    const updatedOccs = [
-      ...recurringOccurrences.filter((o) => !(o.rule_id === ruleId && o.year_month === yearMonth)),
-      newOcc,
-    ];
-
-    setTransactions(updatedTxs);
-    setRecurringOccurrences(updatedOccs);
-    saveLocalEntity(user.id, 'transactions', updatedTxs);
-    saveLocalEntity(user.id, 'recurringOccurrences', updatedOccs);
+    setTransactions(saveLocalEntity(user.id, 'transactions', res.transactions, transactions));
+    setRecurringOccurrences(
+      saveLocalEntity(user.id, 'recurringOccurrences', res.occurrences, recurringOccurrences)
+    );
   };
 
-  const dismissRecurringOccurrence = async (ruleId: string, yearMonth: string) => {
+  const dismissRecurringOccurrence = async (item: OccurrenceConfirmation) => {
     if (!user) return;
-    const rule = recurringRules.find((r) => r.id === ruleId);
-    if (!rule) return;
-
     const newOcc: RecurringOccurrence = {
-      id: `${ruleId}_${yearMonth}`,
+      id: item.occurrenceId,
       user_id: user.id,
-      rule_id: ruleId,
-      year_month: yearMonth,
-      expected_date: `${yearMonth}-01`,
-      amount_cents: rule.amount_cents,
+      rule_id: item.ruleId,
+      year_month: item.date.substring(0, 7),
+      expected_date: item.date,
+      amount_cents: item.amountCents,
       status: 'dismissed',
     };
 
-    const updatedOccs = [
-      ...recurringOccurrences.filter((o) => !(o.rule_id === ruleId && o.year_month === yearMonth)),
-      newOcc,
-    ];
-    setRecurringOccurrences(updatedOccs);
-    saveLocalEntity(user.id, 'recurringOccurrences', updatedOccs);
+    const updatedOccs = [...recurringOccurrences.filter((o) => o.id !== newOcc.id), newOcc];
+    setRecurringOccurrences(saveLocalEntity(user.id, 'recurringOccurrences', updatedOccs, recurringOccurrences));
   };
 
   const saveBudget = async (categoryId: string, yearMonth: string, limitCents: number) => {
@@ -991,8 +1009,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       ];
     }
-    setBudgets(updated);
-    saveLocalEntity(user.id, 'budgets', updated);
+    setBudgets(saveLocalEntity(user.id, 'budgets', updated, budgets));
   };
 
   const copyPreviousMonthBudgets = async (currentYm: string): Promise<number> => {
@@ -1018,8 +1035,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    setBudgets(nextBudgets);
-    saveLocalEntity(user.id, 'budgets', nextBudgets);
+    setBudgets(saveLocalEntity(user.id, 'budgets', nextBudgets, budgets));
     return copiedCount;
   };
 
@@ -1275,13 +1291,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatePurchase,
         deletePurchase,
         payInvoice,
+        applyInvoiceCycleFix,
         addCategory,
         updateCategory,
         archiveCategory,
         addRecurringRule,
         updateRecurringRule,
         deleteRecurringRule,
-        confirmRecurringOccurrence,
+        confirmRecurringOccurrences,
         dismissRecurringOccurrence,
         saveBudget,
         copyPreviousMonthBudgets,

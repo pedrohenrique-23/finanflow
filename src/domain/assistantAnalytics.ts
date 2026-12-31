@@ -15,6 +15,7 @@ import {
   calculateMonthlyMetrics,
   deriveTransactionStatus,
   formatCurrencyBRL,
+  getOpenBills,
   getTodayDateStr,
 } from './finance';
 
@@ -176,7 +177,6 @@ export function buildAggregatedSummary(params: {
   const expByCat = new Map<string, number>();
   const incByCat = new Map<string, number>();
   let pendingIncomeCents = 0;
-  let overdueCount = 0;
 
   for (const tx of transactions) {
     if (tx.is_invoice_payment || tx.category_id === 'cat_invoice_payment') continue;
@@ -185,9 +185,6 @@ export function buildAggregatedSummary(params: {
 
     if (tx.type === 'expense') {
       expByCat.set(tx.category_id, (expByCat.get(tx.category_id) || 0) + tx.amount_cents);
-      if (deriveTransactionStatus(tx, referenceDateStr) === 'overdue') {
-        overdueCount++;
-      }
     } else if (tx.type === 'income') {
       incByCat.set(tx.category_id, (incByCat.get(tx.category_id) || 0) + tx.amount_cents);
       if (tx.status !== 'completed') {
@@ -203,6 +200,11 @@ export function buildAggregatedSummary(params: {
     const catKey = linkedPurchase?.category_id || '__cartao__';
     expByCat.set(catKey, (expByCat.get(catKey) || 0) + inst.amount_cents);
   }
+
+  // Same bills summed in overdueExpenseCents, including the ones left from previous months
+  const overdueCount = getOpenBills(transactions, yearMonth, referenceDateStr).filter(
+    (tx) => deriveTransactionStatus(tx, referenceDateStr) === 'overdue'
+  ).length;
 
   const totalExpForShare = Array.from(expByCat.values()).reduce((a, b) => a + b, 0);
   const totalIncForShare = Array.from(incByCat.values()).reduce((a, b) => a + b, 0);

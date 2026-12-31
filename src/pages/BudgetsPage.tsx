@@ -10,7 +10,7 @@ import {
   Info,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { formatCurrencyBRL, fromCents, toCents, calculateBudgetStatus, addMonthsToYearMonth } from '../domain/finance';
+import { formatCurrencyBRL, fromCents, toCents, parseCurrencyInput, calculateBudgetStatus, calculateCategorySpending, addMonthsToYearMonth } from '../domain/finance';
 
 export const BudgetsPage: React.FC = () => {
   const {
@@ -18,6 +18,7 @@ export const BudgetsPage: React.FC = () => {
     categories,
     transactions,
     installments,
+    purchases,
     selectedYearMonth,
     saveBudget,
     copyPreviousMonthBudgets,
@@ -31,38 +32,14 @@ export const BudgetsPage: React.FC = () => {
     return categories.filter((c) => c.type === 'expense' && !c.is_archived);
   }, [categories]);
 
-  // Calculate actual spending per category in selected month:
-  // Direct cash expenses in category + card installments assigned to this category in this month
-  const categorySpending = useMemo(() => {
-    const map = new Map<string, number>();
-
-    // Direct expenses
-    for (const tx of transactions) {
-      if (
-        tx.type === 'expense' &&
-        tx.status === 'completed' &&
-        tx.payment_method !== 'credit_card' &&
-        !tx.is_invoice_payment &&
-        (tx.date || tx.due_date)?.startsWith(selectedYearMonth)
-      ) {
-        map.set(tx.category_id, (map.get(tx.category_id) || 0) + tx.amount_cents);
-      }
-    }
-
-    // Card installments
-    for (const inst of installments) {
-      if (inst.cycle_year_month === selectedYearMonth) {
-        // default to first expense category if unmapped
-        const defaultCatId = expenseCategories[0]?.id || 'cat_exp_1';
-        map.set(defaultCatId, (map.get(defaultCatId) || 0) + inst.amount_cents);
-      }
-    }
-
-    return map;
-  }, [transactions, installments, selectedYearMonth, expenseCategories]);
+  // Paid cash expenses + card installments, each one in the category of its purchase
+  const categorySpending = useMemo(
+    () => calculateCategorySpending({ yearMonth: selectedYearMonth, transactions, installments, purchases }),
+    [transactions, installments, purchases, selectedYearMonth]
+  );
 
   const handleSaveBudget = async (categoryId: string) => {
-    const val = parseFloat(budgetLimitStr.replace(',', '.'));
+    const val = parseCurrencyInput(budgetLimitStr);
     if (!isNaN(val) && val >= 0) {
       await saveBudget(categoryId, selectedYearMonth, toCents(val));
       setEditingCategoryId(null);

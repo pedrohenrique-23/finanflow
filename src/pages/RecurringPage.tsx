@@ -17,7 +17,16 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { RecurringRule, RecurrenceFrequency, TransactionType } from '../domain/types';
-import { formatCurrencyBRL, formatDateBRL, fromCents, toCents, getTodayDateStr } from '../domain/finance';
+import { formatCurrencyBRL, formatDateBRL, fromCents, toCents, parseCurrencyInput, getTodayDateStr, getExpectedOccurrences, OccurrenceConfirmation } from '../domain/finance';
+
+const WEEKDAYS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
+
+const describeSchedule = (rule: RecurringRule): string => {
+  const [year, month, day] = rule.start_date.split('-').map(Number);
+  if (rule.frequency === 'weekly') return `Toda semana (${WEEKDAYS[new Date(year, month - 1, day).getDay()]})`;
+  if (rule.frequency === 'yearly') return `Todo ano em ${String(rule.day_of_month).padStart(2, '0')}/${String(month).padStart(2, '0')}`;
+  return `Todo dia ${rule.day_of_month}`;
+};
 
 export const RecurringPage: React.FC = () => {
   const {
@@ -28,12 +37,12 @@ export const RecurringPage: React.FC = () => {
     addRecurringRule,
     updateRecurringRule,
     deleteRecurringRule,
-    confirmRecurringOccurrence,
+    confirmRecurringOccurrences,
     dismissRecurringOccurrence,
   } = useApp();
 
   const [isNewRuleModalOpen, setIsNewRuleModalOpen] = useState(false);
-  const [adjustingRuleId, setAdjustingRuleId] = useState<string | null>(null);
+  const [adjustingOccurrenceId, setAdjustingOccurrenceId] = useState<string | null>(null);
   const [adjustedAmountStr, setAdjustedAmountStr] = useState('');
 
   // Edit and Delete Recurring Rule State
@@ -47,6 +56,7 @@ export const RecurringPage: React.FC = () => {
   const [editRuleCategoryId, setEditRuleCategoryId] = useState('');
   const [editRuleFrequency, setEditRuleFrequency] = useState<RecurrenceFrequency>('monthly');
   const [editRuleDayOfMonth, setEditRuleDayOfMonth] = useState('5');
+  const [editRuleStartDate, setEditRuleStartDate] = useState(getTodayDateStr());
   const [editRuleIsActive, setEditRuleIsActive] = useState(true);
   const [editRuleErrorMsg, setEditRuleErrorMsg] = useState('');
 
@@ -62,19 +72,26 @@ export const RecurringPage: React.FC = () => {
 
   // Generate planned occurrences for the selected month
   const monthOccurrences = useMemo(() => {
-    return recurringRules.map((rule) => {
-      const existing = recurringOccurrences.find(
+    return recurringRules.flatMap((rule) => {
+      const saved = recurringOccurrences.filter(
         (occ) => occ.rule_id === rule.id && occ.year_month === selectedYearMonth
       );
-      const isConfirmed = existing?.status === 'confirmed';
-      const isDismissed = existing?.status === 'dismissed';
+      const expected = getExpectedOccurrences(rule, selectedYearMonth);
+      // Keeps what was already confirmed or dismissed, even if the rule was paused or changed later
+      const past = saved
+        .filter((occ) => !expected.some((e) => e.id === occ.id))
+        .map((occ) => ({ id: occ.id, date: occ.expected_date }));
 
-      return {
-        rule,
-        status: isConfirmed ? 'confirmed' : isDismissed ? 'dismissed' : 'pending_confirmation',
-        expectedDate: `${selectedYearMonth}-${String(Math.min(rule.day_of_month, 28)).padStart(2, '0')}`,
-        amountCents: existing ? existing.amount_cents : rule.amount_cents,
-      };
+      return [...expected, ...past].map(({ id, date }) => {
+        const existing = saved.find((occ) => occ.id === id);
+        return {
+          id,
+          rule,
+          status: existing?.status ?? 'pending_confirmation',
+          expectedDate: existing?.status === 'confirmed' ? existing.expected_date : date,
+          amountCents: existing ? existing.amount_cents : rule.amount_cents,
+        };
+      });
     });
   }, [recurringRules, recurringOccurrences, selectedYearMonth]);
 
@@ -84,7 +101,7 @@ export const RecurringPage: React.FC = () => {
     e.preventDefault();
     setErrorMsg('');
 
-    const amt = parseFloat(amountStr.replace(',', '.'));
+    const amt = parseCurrencyInput(amountStr);
     if (isNaN(amt) || amt <= 0) {
       setErrorMsg('Informe um valor válido.');
       return;
@@ -121,6 +138,7 @@ export const RecurringPage: React.FC = () => {
     setEditRuleCategoryId(rule.category_id);
     setEditRuleFrequency(rule.frequency);
     setEditRuleDayOfMonth(String(rule.day_of_month));
+    setEditRuleStartDate(rule.start_date);
     setEditRuleIsActive(rule.is_active);
     setEditRuleErrorMsg('');
   };
@@ -130,7 +148,7 @@ export const RecurringPage: React.FC = () => {
     if (!editingRule) return;
     setEditRuleErrorMsg('');
 
-    const amt = parseFloat(editRuleAmountStr.replace(',', '.'));
+    const amt = parseCurrencyInput(editRuleAmountStr);
     if (isNaN(amt) || amt <= 0) {
       setEditRuleErrorMsg('Informe um valor válido maior que zero.');
       return;
@@ -157,6 +175,7 @@ export const RecurringPage: React.FC = () => {
       category_id: catId,
       frequency: editRuleFrequency,
       day_of_month: day,
+      start_date: editRuleStartDate,
       is_active: editRuleIsActive,
     });
 
@@ -173,19 +192,25 @@ export const RecurringPage: React.FC = () => {
     setDeletingRule(null);
   };
 
-  const handleConfirmSingle = async (ruleId: string, customCents?: number) => {
-    await confirmRecurringOccurrence(ruleId, selectedYearMonth, customCents);
-    setAdjustingRuleId(null);
+  type MonthOccurrence = (typeof monthOccurrences)[number];
+  const toConfirmation = (item: MonthOccurrence, amountCents = item.amountCents): OccurrenceConfirmation => ({
+    occurrenceId: item.id,
+    ruleId: item.rule.id,
+    date: item.expectedDate,
+    amountCents,
+  });
+
+  const handleConfirmSingle = async (item: MonthOccurrence, customCents?: number) => {
+    await confirmRecurringOccurrences([toConfirmation(item, customCents)]);
+    setAdjustingOccurrenceId(null);
   };
 
   const handleConfirmAll = async () => {
-    for (const item of pendingOccurrences) {
-      await confirmRecurringOccurrence(item.rule.id, selectedYearMonth, item.amountCents);
-    }
+    await confirmRecurringOccurrences(pendingOccurrences.map((item) => toConfirmation(item)));
   };
 
-  const handleDismissSingle = async (ruleId: string) => {
-    await dismissRecurringOccurrence(ruleId, selectedYearMonth);
+  const handleDismissSingle = async (item: MonthOccurrence) => {
+    await dismissRecurringOccurrence(toConfirmation(item));
   };
 
   return (
@@ -239,16 +264,17 @@ export const RecurringPage: React.FC = () => {
               </tr>
             </thead>
             <tbody>
-              {monthOccurrences.map(({ rule, status, expectedDate, amountCents }) => {
+              {monthOccurrences.map((item) => {
+                const { id, rule, status, expectedDate, amountCents } = item;
                 const category = categories.find((c) => c.id === rule.category_id);
                 const isExpense = rule.type === 'expense';
-                const isAdjusting = adjustingRuleId === rule.id;
+                const isAdjusting = adjustingOccurrenceId === id;
 
                 return (
-                  <tr key={rule.id}>
+                  <tr key={id}>
                     <td>
                       <div style={{ fontWeight: 600 }}>{rule.description}</div>
-                      <div className="tx-meta-sub">{category?.name} • Todo dia {rule.day_of_month}</div>
+                      <div className="tx-meta-sub">{category?.name} • {describeSchedule(rule)}</div>
                     </td>
 
                     <td>
@@ -272,9 +298,9 @@ export const RecurringPage: React.FC = () => {
                           />
                           <button
                             onClick={() => {
-                              const val = parseFloat(adjustedAmountStr.replace(',', '.'));
+                              const val = parseCurrencyInput(adjustedAmountStr);
                               if (!isNaN(val) && val > 0) {
-                                handleConfirmSingle(rule.id, toCents(val));
+                                handleConfirmSingle(item, toCents(val));
                               }
                             }}
                             className="btn btn-primary btn-sm"
@@ -312,7 +338,7 @@ export const RecurringPage: React.FC = () => {
                         {status === 'pending_confirmation' ? (
                           <>
                             <button
-                              onClick={() => handleConfirmSingle(rule.id, amountCents)}
+                              onClick={() => handleConfirmSingle(item)}
                               className="btn btn-primary btn-sm"
                               title="Confirmar valor e lançar como pendente no extrato"
                             >
@@ -322,7 +348,7 @@ export const RecurringPage: React.FC = () => {
 
                             <button
                               onClick={() => {
-                                setAdjustingRuleId(rule.id);
+                                setAdjustingOccurrenceId(id);
                                 setAdjustedAmountStr(String(fromCents(amountCents)));
                               }}
                               className="btn btn-secondary btn-sm"
@@ -333,7 +359,7 @@ export const RecurringPage: React.FC = () => {
                             </button>
 
                             <button
-                              onClick={() => handleDismissSingle(rule.id)}
+                              onClick={() => handleDismissSingle(item)}
                               className="btn btn-outline btn-sm"
                               title="Ignorar neste mês"
                             >
@@ -386,7 +412,9 @@ export const RecurringPage: React.FC = () => {
           </table>
         ) : (
           <div className="empty-state">
-            <p className="empty-title">Nenhuma regra de recorrência cadastrada</p>
+            <p className="empty-title">
+              {recurringRules.length > 0 ? 'Nenhuma recorrência prevista para este mês' : 'Nenhuma regra de recorrência cadastrada'}
+            </p>
             <p className="empty-desc">
               Cadastre despesas fixas (como aluguel, luz e assinaturas) ou receitas previsíveis (salário, freelance)
               para acompanhar e confirmar a cada virada de mês sem gerar duplicatas.
@@ -452,7 +480,7 @@ export const RecurringPage: React.FC = () => {
                     </div>
 
                     <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                      {category?.name || 'Geral'} • Todo dia {rule.day_of_month} • {rule.frequency === 'monthly' ? 'Mensal' : rule.frequency === 'weekly' ? 'Semanal' : 'Anual'}
+                      {category?.name || 'Geral'} • {describeSchedule(rule)} • {rule.frequency === 'monthly' ? 'Mensal' : rule.frequency === 'weekly' ? 'Semanal' : 'Anual'}
                     </div>
 
                     <div style={{ fontSize: 'var(--text-lg)', fontWeight: 800, marginTop: '0.5rem', color: isExpense ? 'var(--color-expense)' : 'var(--color-income)' }}>
@@ -593,6 +621,7 @@ export const RecurringPage: React.FC = () => {
                 </div>
 
                 <div className="form-row form-row-2">
+                  {frequency !== 'weekly' && (
                   <div className="form-group">
                     <label className="form-label" htmlFor="rec-day">Dia do Mês para Vencimento</label>
                     <input
@@ -606,6 +635,7 @@ export const RecurringPage: React.FC = () => {
                       required
                     />
                   </div>
+                  )}
 
                   <div className="form-group">
                     <label className="form-label" htmlFor="rec-freq">Frequência</label>
@@ -620,6 +650,25 @@ export const RecurringPage: React.FC = () => {
                       <option value="yearly">Anual</option>
                     </select>
                   </div>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label" htmlFor="rec-start">Data de Início</label>
+                  <input
+                    id="rec-start"
+                    type="date"
+                    className="form-input"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    required
+                  />
+                  <span className="form-hint">
+                    {frequency === 'weekly'
+                      ? 'Repete a cada 7 dias a partir desta data.'
+                      : frequency === 'yearly'
+                      ? 'O mês desta data é o mês da cobrança anual.'
+                      : 'As previsões começam no mês desta data.'}
+                  </span>
                 </div>
               </div>
 
@@ -740,6 +789,7 @@ export const RecurringPage: React.FC = () => {
                 </div>
 
                 <div className="form-row form-row-2">
+                  {editRuleFrequency !== 'weekly' && (
                   <div className="form-group">
                     <label className="form-label" htmlFor="edit-rec-day">Dia do Mês para Vencimento</label>
                     <input
@@ -753,6 +803,7 @@ export const RecurringPage: React.FC = () => {
                       required
                     />
                   </div>
+                  )}
 
                   <div className="form-group">
                     <label className="form-label" htmlFor="edit-rec-freq">Frequência</label>
@@ -769,6 +820,25 @@ export const RecurringPage: React.FC = () => {
                   </div>
                 </div>
 
+                <div className="form-group">
+                  <label className="form-label" htmlFor="edit-rec-start">Data de Início</label>
+                  <input
+                    id="edit-rec-start"
+                    type="date"
+                    className="form-input"
+                    value={editRuleStartDate}
+                    onChange={(e) => setEditRuleStartDate(e.target.value)}
+                    required
+                  />
+                  <span className="form-hint">
+                    {editRuleFrequency === 'weekly'
+                      ? 'Repete a cada 7 dias a partir desta data.'
+                      : editRuleFrequency === 'yearly'
+                      ? 'O mês desta data é o mês da cobrança anual.'
+                      : 'As previsões começam no mês desta data.'}
+                  </span>
+                </div>
+
                 <div className="form-group" style={{ marginTop: '0.5rem' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', cursor: 'pointer', fontSize: 'var(--text-sm)', color: 'var(--text-primary)' }}>
                     <input
@@ -777,7 +847,7 @@ export const RecurringPage: React.FC = () => {
                       onChange={(e) => setEditRuleIsActive(e.target.checked)}
                       style={{ width: '1.1rem', height: '1.1rem', accentColor: 'var(--brand-primary)' }}
                     />
-                    <span>Regra de recorrência ativa (gera previsões mensalmente)</span>
+                    <span>Regra de recorrência ativa (gera previsões)</span>
                   </label>
                 </div>
               </div>
