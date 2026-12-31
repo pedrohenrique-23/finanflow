@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { X, Check, ArrowDownLeft, ArrowUpRight, Zap, Mic, MicOff } from 'lucide-react';
 import { Transaction, TransactionType, PaymentMethod } from '../domain/types';
-import { toCents, fromCents, getTodayDateStr, formatCurrencyBRL } from '../domain/finance';
+import { toCents, parseCurrencyInput, fromCents, getTodayDateStr, formatCurrencyBRL } from '../domain/finance';
 import { parseQuickEntry } from '../domain/quickEntry';
 import { loadCategoryRules } from '../services/categoryRules';
 import { useApp } from '../context/AppContext';
@@ -60,7 +60,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   onClose,
   transactionToEdit,
 }) => {
-  const { user, categories, creditCards, addTransaction, updateTransaction, selectedYearMonth } = useApp();
+  const { user, categories, creditCards, addTransaction, updateTransaction, deleteTransaction, addPurchase, selectedYearMonth } = useApp();
 
   const [type, setType] = useState<TransactionType>('expense');
   const [description, setDescription] = useState('');
@@ -71,6 +71,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('account');
   const [status, setStatus] = useState<'completed' | 'pending'>('completed');
   const [notes, setNotes] = useState('');
+  const [cardId, setCardId] = useState('');
+  const [installmentsCount, setInstallmentsCount] = useState(1);
   const [errorMsg, setErrorMsg] = useState('');
   const [quickText, setQuickText] = useState('');
   const [quickFeedback, setQuickFeedback] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
@@ -122,6 +124,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setStatus('completed');
       setNotes('');
     }
+    setCardId('');
+    setInstallmentsCount(1);
     setErrorMsg('');
     setQuickText('');
     setQuickFeedback(null);
@@ -139,6 +143,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       }
     }
   }, [type, availableCategories, categoryId]);
+
+  const activeCards = creditCards.filter((c) => !c.is_archived);
+  const isCardPurchase = type === 'expense' && paymentMethod === 'credit_card';
+  const selectedCardId = cardId || activeCards[0]?.id || '';
 
   if (!isOpen) return null;
 
@@ -276,7 +284,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       return;
     }
 
-    const parsedAmount = parseFloat(amountStr.replace(',', '.'));
+    const parsedAmount = parseCurrencyInput(amountStr);
     if (isNaN(parsedAmount) || parsedAmount <= 0) {
       setErrorMsg('Informe um valor financeiro válido maior que zero.');
       return;
@@ -284,8 +292,25 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
     const amountCents = toCents(parsedAmount);
 
+    if (isCardPurchase && !selectedCardId) {
+      setErrorMsg('Cadastre um cartão na tela Cartões antes de lançar uma compra no crédito.');
+      return;
+    }
+
     try {
-      if (transactionToEdit) {
+      if (isCardPurchase) {
+        // Compra no crédito entra na fatura do cartão, não no extrato da conta
+        await addPurchase({
+          cardId: selectedCardId,
+          description: description.trim(),
+          totalAmountCents: amountCents,
+          purchaseDate: date,
+          categoryId,
+          installmentsCount,
+          notes: notes.trim(),
+        });
+        if (transactionToEdit) await deleteTransaction(transactionToEdit.id);
+      } else if (transactionToEdit) {
         await updateTransaction({
           ...transactionToEdit,
           description: description.trim(),
@@ -414,7 +439,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
             <button
               type="button"
-              onClick={() => setType('income')}
+              onClick={() => {
+                setType('income');
+                if (paymentMethod === 'credit_card') setPaymentMethod('account');
+              }}
               className="btn"
               style={{
                 backgroundColor: type === 'income' ? 'var(--color-income-bg)' : 'var(--bg-surface-elevated)',
@@ -495,6 +523,23 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               />
             </div>
 
+            {isCardPurchase ? (
+              <div className="form-group">
+                <label className="form-label" htmlFor="tx-installments">Parcelas</label>
+                <select
+                  id="tx-installments"
+                  className="form-select"
+                  value={installmentsCount}
+                  onChange={(e) => setInstallmentsCount(Number(e.target.value))}
+                >
+                  {Array.from({ length: 48 }, (_, i) => i + 1).map((n) => (
+                    <option key={n} value={n}>
+                      {n === 1 ? 'À vista (1x)' : `${n}x`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
             <div className="form-group">
               <label className="form-label" htmlFor="tx-due">Data de Vencimento</label>
               <input
@@ -506,6 +551,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 placeholder="Opcional"
               />
             </div>
+            )}
           </div>
 
           <div className="form-row form-row-2">
@@ -519,10 +565,28 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               >
                 <option value="account">Conta Corrente / PIX</option>
                 <option value="cash">Dinheiro em Espécie</option>
-                <option value="credit_card">Cartão de Crédito</option>
+                {type === 'expense' && <option value="credit_card">Cartão de Crédito</option>}
               </select>
             </div>
 
+            {isCardPurchase ? (
+              <div className="form-group">
+                <label className="form-label" htmlFor="tx-card">Cartão</label>
+                <select
+                  id="tx-card"
+                  className="form-select"
+                  value={selectedCardId}
+                  onChange={(e) => setCardId(e.target.value)}
+                >
+                  {activeCards.length === 0 && <option value="">Nenhum cartão cadastrado</option>}
+                  {activeCards.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
             <div className="form-group">
               <label className="form-label" htmlFor="tx-status">Status</label>
               <select
@@ -537,6 +601,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 <option value="pending">Pendente</option>
               </select>
             </div>
+            )}
           </div>
 
           <div className="form-group">

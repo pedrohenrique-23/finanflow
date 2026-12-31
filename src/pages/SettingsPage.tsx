@@ -17,7 +17,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { fromCents, toCents } from '../domain/finance';
+import { fromCents, toCents, parseCurrencyInput } from '../domain/finance';
 
 export const SettingsPage: React.FC = () => {
   const { profile, updateProfile, theme, toggleTheme, user, updateUserCredentials, logout } = useApp();
@@ -87,7 +87,7 @@ export const SettingsPage: React.FC = () => {
 
   const handleSaveBalance = async (e: React.FormEvent) => {
     e.preventDefault();
-    const val = parseFloat(initialBalanceStr.replace(',', '.'));
+    const val = parseCurrencyInput(initialBalanceStr);
     if (!isNaN(val) && val >= 0) {
       await updateProfile({
         initial_balance_cents: toCents(val),

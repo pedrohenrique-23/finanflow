@@ -16,13 +16,15 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { InvoiceCycleFixModal } from '../components/InvoiceCycleFixModal';
 import { CreditCard, CreditCardPurchase, Installment, Invoice } from '../domain/types';
 import {
   formatCurrencyBRL,
   formatDateBRL,
   fromCents,
-  toCents,
+  toCents, parseCurrencyInput,
   calculateCardLimits,
+  planInvoiceCycleFix,
   getTodayDateStr,
 } from '../domain/finance';
 
@@ -36,6 +38,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
     purchases,
     installments,
     invoices,
+    invoicePayments,
     categories,
     selectedYearMonth,
     addCard,
@@ -126,12 +129,20 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
     );
   }, [activeCard, installments, selectedYearMonth]);
 
+  // Purchases saved in the wrong invoice by the old cycle rule
+  const [isCycleFixOpen, setIsCycleFixOpen] = useState(false);
+  const cycleFixPlans = useMemo(
+    () => planInvoiceCycleFix({ creditCards, purchases, installments, invoicePayments }),
+    [creditCards, purchases, installments, invoicePayments]
+  );
+  const cycleFixCount = cycleFixPlans.reduce((sum, p) => sum + p.purchases.length, 0);
+
   // Handle New Card Submit
   const handleCreateCard = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
-    const limitVal = parseFloat(cardLimitStr.replace(',', '.'));
+    const limitVal = parseCurrencyInput(cardLimitStr);
     if (isNaN(limitVal) || limitVal <= 0) {
       setErrorMsg('Informe um limite total válido.');
       return;
@@ -171,7 +182,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
     if (!editingCard) return;
     setErrorMsg('');
 
-    const limitVal = parseFloat(editCardLimitStr.replace(',', '.'));
+    const limitVal = parseCurrencyInput(editCardLimitStr);
     if (isNaN(limitVal) || limitVal <= 0) {
       setErrorMsg('Informe um limite válido maior que zero.');
       return;
@@ -207,7 +218,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
     e.preventDefault();
     setErrorMsg('');
 
-    const amt = parseFloat(purchaseAmountStr.replace(',', '.'));
+    const amt = parseCurrencyInput(purchaseAmountStr);
     if (isNaN(amt) || amt <= 0) {
       setErrorMsg('Informe um valor de compra válido.');
       return;
@@ -252,7 +263,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
     e.preventDefault();
     if (!paymentInvoice) return;
 
-    const amt = parseFloat(paymentAmountStr.replace(',', '.'));
+    const amt = parseCurrencyInput(paymentAmountStr);
     if (isNaN(amt) || amt <= 0) {
       setErrorMsg('Informe um valor de pagamento válido.');
       return;
@@ -286,7 +297,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
     if (!editingPurchase) return;
     setErrorMsg('');
 
-    const amt = parseFloat(editAmountStr.replace(',', '.'));
+    const amt = parseCurrencyInput(editAmountStr);
     if (isNaN(amt) || amt <= 0) {
       setErrorMsg('Informe um valor de compra válido.');
       return;
@@ -348,6 +359,24 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
           )}
         </div>
       </div>
+
+      {cycleFixCount > 0 && (
+        <div className="alert-banner warning">
+          <AlertTriangle size={20} style={{ flexShrink: 0 }} />
+          <div style={{ flex: 1 }}>
+            {cycleFixCount === 1
+              ? '1 compra antiga está uma fatura antes da correta.'
+              : `${cycleFixCount} compras antigas estão uma fatura antes da correta.`}
+          </div>
+          <button type="button" onClick={() => setIsCycleFixOpen(true)} className="btn btn-sm btn-secondary">
+            Ver prévia
+          </button>
+        </div>
+      )}
+
+      {isCycleFixOpen && cycleFixCount > 0 && (
+        <InvoiceCycleFixModal plans={cycleFixPlans} onClose={() => setIsCycleFixOpen(false)} />
+      )}
 
       {creditCards.length === 0 ? (
         <div className="card empty-state">
@@ -545,7 +574,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
                     Fatura de {selectedYearMonth} ({activeCard.name})
                   </h3>
                   <span className="card-subtitle">
-                    Vencimento: dia {activeCard.due_day} • Compras efetuadas após o dia {activeCard.closing_day} entrarão no ciclo seguinte
+                    Vencimento: dia {activeCard.due_day} • Compras a partir do dia {activeCard.closing_day} entrarão no ciclo seguinte
                   </span>
                 </div>
 
@@ -1116,7 +1145,7 @@ export const CardsPage: React.FC<CardsPageProps> = ({ onNavigateTab }) => {
                     onChange={(e) => setEditInstallmentsCount(Number(e.target.value))}
                   >
                     {Array.from({ length: 48 }, (_, i) => i + 1).map((n) => {
-                      const totalVal = parseFloat(editAmountStr.replace(',', '.')) || 0;
+                      const totalVal = parseCurrencyInput(editAmountStr) || 0;
                       const approxInst = totalVal > 0 ? (totalVal / n).toFixed(2) : '0,00';
                       return (
                         <option key={n} value={n}>

@@ -1,31 +1,14 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 // Default from environment variables
-const envUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const envKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const env: Partial<ImportMetaEnv> = import.meta.env ?? {}; // indefinido fora do Vite (testes)
+const envUrl = env.VITE_SUPABASE_URL || '';
+const envKey = env.VITE_SUPABASE_ANON_KEY || '';
 
 let customUrl = localStorage.getItem('finanflow_supabase_url') || envUrl;
 let customKey = localStorage.getItem('finanflow_supabase_anon_key') || envKey;
 
 let supabaseInstance: SupabaseClient | null = null;
-
-// Fetch shared Supabase config from server on startup
-if (typeof window !== 'undefined') {
-  fetch('/api/supabase-config')
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      if (data && data.url && data.anonKey) {
-        if (!customUrl || customUrl.includes('your-project')) {
-          customUrl = data.url;
-          customKey = data.anonKey;
-          localStorage.setItem('finanflow_supabase_url', data.url);
-          localStorage.setItem('finanflow_supabase_anon_key', data.anonKey);
-          supabaseInstance = null;
-        }
-      }
-    })
-    .catch(() => {});
-}
 
 export function getSupabaseCredentials() {
   return {
@@ -35,18 +18,25 @@ export function getSupabaseCredentials() {
   };
 }
 
-export async function saveSupabaseCredentials(
-  url: string,
-  anonKey: string
-): Promise<{ savedLocally: boolean; syncedToServer: boolean; message: string }> {
-  let accessToken: string | undefined;
+/** A service_role key bypasses RLS and must never be stored in the browser. */
+function isSecretKey(key: string): boolean {
+  if (key.startsWith('sb_secret_')) return true;
   try {
-    const currentClient = supabaseInstance || getSupabaseClient();
-    if (currentClient) {
-      const { data } = await currentClient.auth.getSession();
-      accessToken = data.session?.access_token;
-    }
-  } catch {}
+    const payload = key.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(payload)).role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
+/** Saves the project credentials in this browser only. */
+export function saveSupabaseCredentials(url: string, anonKey: string): { success: boolean; message: string } {
+  if (url.trim() && !/^https?:\/\/[^\s/]+/.test(url.trim())) {
+    return { success: false, message: 'URL do projeto Supabase inválida.' };
+  }
+  if (isSecretKey(anonKey.trim())) {
+    return { success: false, message: 'Esta é uma chave secreta (service_role). Use apenas a chave anon pública.' };
+  }
 
   customUrl = url.trim();
   customKey = anonKey.trim();
@@ -61,54 +51,7 @@ export async function saveSupabaseCredentials(
     localStorage.removeItem('finanflow_supabase_anon_key');
   }
   supabaseInstance = null; // force re-instantiation
-
-  if (!accessToken && customUrl && customKey && !customUrl.includes('your-project')) {
-    try {
-      const nextClient = getSupabaseClient();
-      if (nextClient) {
-        const { data } = await nextClient.auth.getSession();
-        accessToken = data.session?.access_token;
-      }
-    } catch {}
-  }
-
-  // Synchronize with server so mobile and desktop share the exact same Supabase connection
-  try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (accessToken) {
-      headers.Authorization = `Bearer ${accessToken}`;
-    }
-
-    const res = await fetch('/api/supabase-config', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ url: customUrl, anonKey: customKey }),
-    });
-    const payload = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        savedLocally: true,
-        syncedToServer: false,
-        message:
-          payload?.error ||
-          'Credenciais salvas localmente, mas não foi possível sincronizar no servidor.',
-      };
-    }
-
-    return {
-      savedLocally: true,
-      syncedToServer: true,
-      message:
-        payload?.message ||
-        'Credenciais salvas e sincronizadas no servidor com sucesso.',
-    };
-  } catch {
-    return {
-      savedLocally: true,
-      syncedToServer: false,
-      message: 'Credenciais salvas localmente neste navegador.',
-    };
-  }
+  return { success: true, message: 'Credenciais salvas neste navegador.' };
 }
 
 export function getSupabaseClient(): SupabaseClient | null {

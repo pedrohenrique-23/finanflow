@@ -27,7 +27,7 @@ import {
   Legend,
 } from 'recharts';
 import { useApp } from '../context/AppContext';
-import { formatCurrencyBRL, formatDateBRL, fromCents, deriveTransactionStatus } from '../domain/finance';
+import { formatCurrencyBRL, formatDateBRL, fromCents, deriveTransactionStatus, getOpenBills } from '../domain/finance';
 
 const COLORS = ['#ef4444', '#f97316', '#eab308', '#10b981', '#06b6d4', '#6366f1', '#a855f7', '#ec4899', '#64748b'];
 
@@ -65,16 +65,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onOpenNewTx, onNav
     });
   }, [transactions, selectedYearMonth]);
 
-  // Upcoming and overdue obligations in this month
+  // Obligations of this month, plus the ones overdue from previous months
   const upcomingBills = useMemo(() => {
-    return monthTransactions
-      .filter((tx) => tx.type === 'expense' && tx.status === 'pending')
+    return getOpenBills(transactions, selectedYearMonth)
       .map((tx) => ({
         ...tx,
         derivedStatus: deriveTransactionStatus(tx),
       }))
       .sort((a, b) => (a.due_date || a.date).localeCompare(b.due_date || b.date));
-  }, [monthTransactions]);
+  }, [transactions, selectedYearMonth]);
 
   // Category breakdown for expenses
   const categoryExpensesData = useMemo(() => {

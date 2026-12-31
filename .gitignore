@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+# Banco local das versões antigas do servidor: continha senhas
+/data/

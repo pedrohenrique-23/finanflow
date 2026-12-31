@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { DollarSign, Calendar, Moon, Sun, ShieldAlert, Check, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { toCents, fromCents, getTodayDateStr } from '../domain/finance';
+import { toCents, parseCurrencyInput, fromCents, getTodayDateStr } from '../domain/finance';
 import { BrandLogo } from './BrandLogo';
 
 interface OnboardingModalProps {
@@ -33,7 +33,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ isOpen, onClos
     e.preventDefault();
     setErrorMsg('');
 
-    const parsedBalance = initialBalanceStr ? parseFloat(initialBalanceStr.replace(',', '.')) : 0;
+    const parsedBalance = initialBalanceStr ? parseCurrencyInput(initialBalanceStr) : 0;
     if (isNaN(parsedBalance) || parsedBalance < 0) {
       setErrorMsg('Informe um valor de saldo inicial válido (zero ou positivo).');
       return;

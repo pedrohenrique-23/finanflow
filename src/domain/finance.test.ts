@@ -14,11 +14,20 @@ import {
   calculateBudgetStatus,
   isRecurrenceAlreadyConfirmed,
   addMonthsToYearMonth,
-  deriveInvoicesFromInstallments,
-  buildConfirmedRecurringTransaction,
+  applyInvoiceCycleFix,
+  planInvoiceCycleFix,
+  calculateCategorySpending,
+  calculateClosingDateForCycle,
+  confirmOccurrences,
+  deriveInvoices,
+  getExpectedOccurrences,
+  getOpenBills,
+  parseCurrencyInput,
+  restoreLiquidatedInstallments,
 } from './finance';
 import {
   CreditCard,
+  CreditCardPurchase,
   Installment,
   Invoice,
   InvoicePayment,
@@ -460,7 +469,7 @@ test('Orçamento por categoria calcula percentuais e status corretamente', () =>
   assert.equal(statusExceeded.status, 'exceeded');
 });
 
-test('deriveInvoicesFromInstallments agrupa 1 fatura por cartão/mês, ignora órfãs e casa pagamento por invoice_id', () => {
+test('deriveInvoices agrupa 1 fatura por cartão/mês, ignora órfãs e casa pagamento por invoice_id', () => {
   const cards: CreditCard[] = [
     {
       id: 'card-nubank',
@@ -526,7 +535,7 @@ test('deriveInvoicesFromInstallments agrupa 1 fatura por cartão/mês, ignora ó
     },
   ];
 
-  const derived = deriveInvoicesFromInstallments({
+  const derived = deriveInvoices({
     installments,
     creditCards: cards,
     invoicePayments: payments,
@@ -540,7 +549,7 @@ test('deriveInvoicesFromInstallments agrupa 1 fatura por cartão/mês, ignora ó
   assert.equal(derived[0].status, 'paid');
 });
 
-test('buildConfirmedRecurringTransaction confirma o valor da recorrência mas lança transação no extrato como pendente', () => {
+test('confirmOccurrences confirma o valor da recorrência mas lança transação no extrato como pendente', () => {
   const expenseRule: RecurringRule = {
     id: 'rule-aluguel',
     user_id: 'u1',
@@ -554,12 +563,17 @@ test('buildConfirmedRecurringTransaction confirma o valor da recorrência mas la
     is_active: true,
   };
 
-  const { transaction: expTx, occurrence: expOcc } = buildConfirmedRecurringTransaction({
-    rule: expenseRule,
-    yearMonth: '2026-12',
-    userId: 'u1',
-    customAmountCents: toCents(1650),
-  });
+  const confirm = (rule: RecurringRule, date: string, amountCents: number) => {
+    const { transactions, occurrences } = confirmOccurrences({
+      userId: 'u1',
+      items: [{ occurrenceId: `${rule.id}_2026-12`, ruleId: rule.id, date, amountCents }],
+      rules: [rule],
+      transactions: [],
+      occurrences: [],
+    });
+    return { transaction: transactions[0], occurrence: occurrences[0] };
+  };
+  const { transaction: expTx, occurrence: expOcc } = confirm(expenseRule, '2026-12-10', toCents(1650));
 
   assert.equal(expOcc.status, 'confirmed');
   assert.equal(expOcc.amount_cents, toCents(1650));
@@ -582,14 +596,249 @@ test('buildConfirmedRecurringTransaction confirma o valor da recorrência mas la
     is_active: true,
   };
 
-  const { transaction: incTx, occurrence: incOcc } = buildConfirmedRecurringTransaction({
-    rule: incomeRule,
-    yearMonth: '2026-12',
-    userId: 'u1',
-  });
+  const { transaction: incTx, occurrence: incOcc } = confirm(incomeRule, '2026-12-05', incomeRule.amount_cents);
 
   assert.equal(incOcc.status, 'confirmed');
   assert.equal(incTx.status, 'pending');
   assert.equal(incTx.amount_cents, toCents(5000));
 });
 
+// ---------------------------------------------------------------------------
+// Regressões
+// ---------------------------------------------------------------------------
+
+const makeTx = (over: Partial<Transaction> = {}): Transaction => ({
+  id: 'tx', user_id: 'u', description: 'Conta', amount_cents: 10000, type: 'expense', category_id: 'cat-a',
+  date: '2026-12-10', status: 'completed', payment_method: 'account', ...over,
+});
+
+const makeRule = (over: Partial<RecurringRule> = {}): RecurringRule => ({
+  id: 'r', user_id: 'u', description: 'Regra', amount_cents: 5000, type: 'expense', category_id: 'cat-a',
+  frequency: 'monthly', day_of_month: 10, start_date: '2026-11-15', is_active: true, ...over,
+});
+
+const makeCard = (over: Partial<CreditCard> = {}): CreditCard => ({
+  id: 'c', user_id: 'u', name: 'Cartão', limit_cents: 500000, closing_day: 28, due_day: 5, color: '#000',
+  is_archived: false, ...over,
+});
+
+const makePayment = (over: Partial<InvoicePayment> = {}): InvoicePayment => ({
+  id: 'pay', user_id: 'u', invoice_id: 'inv_c_2026-12', card_id: 'c', amount_cents: 10000,
+  payment_date: '2026-12-05', ...over,
+});
+
+const makeInstallments = (over: Partial<Parameters<typeof generateInstallments>[0]> = {}) =>
+  generateInstallments({
+    purchaseId: 'p', userId: 'u', cardId: 'c', totalAmountCents: 10000, installmentsCount: 1,
+    purchaseDate: '2026-11-10', closingDay: 28, dueDay: 5, ...over,
+  });
+
+test('parseCurrencyInput aceita formato brasileiro e de campo numérico', () => {
+  assert.equal(parseCurrencyInput('1.234,56'), 1234.56);
+  assert.equal(parseCurrencyInput('R$ 1.234.567,89'), 1234567.89);
+  assert.equal(parseCurrencyInput('1234,5'), 1234.5);
+  assert.equal(parseCurrencyInput('1234.56'), 1234.56);
+  assert.equal(parseCurrencyInput('1.234'), 1234);
+  assert.equal(parseCurrencyInput('0,99'), 0.99);
+  for (const invalid of ['', 'abc', '1,2,3', '12.34,5']) assert.ok(Number.isNaN(parseCurrencyInput(invalid)), invalid);
+});
+
+test('Fatura que vence no mês seguinte ao fechamento nunca vence antes da compra', () => {
+  const [before] = makeInstallments({ purchaseDate: '2026-04-10' });
+  assert.equal(before.cycle_year_month, '2026-05');
+  assert.equal(before.due_date, '2026-05-05');
+
+  const [after] = makeInstallments({ purchaseDate: '2026-04-28' });
+  assert.equal(after.due_date, '2026-06-05');
+
+  // Qualquer combinação de fechamento, vencimento e dia de compra
+  for (let closingDay = 1; closingDay <= 31; closingDay++) {
+    for (let dueDay = 1; dueDay <= 31; dueDay++) {
+      for (const day of ['01', '15', '30']) {
+        const purchaseDate = `2026-04-${day}`;
+        const [inst] = makeInstallments({ purchaseDate, closingDay, dueDay });
+        assert.ok(inst.due_date >= purchaseDate, `compra ${purchaseDate}, fecha ${closingDay}, vence ${dueDay}`);
+      }
+    }
+  }
+});
+
+test('Data de fechamento acompanha o vencimento e respeita meses curtos', () => {
+  assert.equal(calculateClosingDateForCycle('2026-05', 28, 5), '2026-04-28');
+  assert.equal(calculateClosingDateForCycle('2026-05', 20, 28), '2026-05-20');
+  assert.equal(calculateClosingDateForCycle('2027-03', 31, 10), '2027-02-28');
+});
+
+test('Pagamento quita a fatura certa mesmo feito em outro mês', () => {
+  const installments = [
+    ...makeInstallments({ purchaseId: 'p1', purchaseDate: '2026-11-10' }), // fatura 2026-12
+    ...makeInstallments({ purchaseId: 'p2', purchaseDate: '2026-12-10' }), // fatura 2027-01
+  ];
+  const byId = (payment: InvoicePayment) =>
+    new Map(
+      deriveInvoices({ userId: 'u', installments, creditCards: [makeCard()], invoicePayments: [payment] })
+        .map((i) => [i.year_month, i.status])
+    );
+
+  const early = byId(makePayment({ payment_date: '2026-11-29' }));
+  assert.equal(early.get('2026-12'), 'paid');
+  assert.equal(early.get('2027-01'), 'open');
+
+  const late = byId(makePayment({ payment_date: '2027-01-03' }));
+  assert.equal(late.get('2026-12'), 'paid');
+  assert.equal(late.get('2027-01'), 'open');
+
+  const partial = byId(makePayment({ amount_cents: 4000 }));
+  assert.equal(partial.get('2026-12'), 'partially_paid');
+});
+
+test('Editar compra de fatura paga não volta a ocupar o limite', () => {
+  const run = (totalAmountCents: number) =>
+    restoreLiquidatedInstallments({
+      purchaseId: 'p',
+      installments: makeInstallments({ totalAmountCents }),
+      invoicePayments: [makePayment()],
+    })[0].is_liquidated;
+  assert.equal(run(10000), true);
+  assert.equal(run(15000), false); // passou a dever a diferença
+});
+
+test('Compra no cartão conta no orçamento da própria categoria', () => {
+  const spending = calculateCategorySpending({
+    yearMonth: '2026-12',
+    transactions: [makeTx({ category_id: 'mercado', amount_cents: 7000 }), makeTx({ is_invoice_payment: true })],
+    installments: makeInstallments(),
+    purchases: [{
+      id: 'p', user_id: 'u', card_id: 'c', description: 'Cinema', total_amount_cents: 10000,
+      purchase_date: '2026-11-10', category_id: 'lazer', installments_count: 1,
+    }],
+  });
+  assert.deepEqual([...spending].sort(), [['lazer', 10000], ['mercado', 7000]]);
+});
+
+test('Conta vencida de mês anterior entra no alerta e no saldo previsto', () => {
+  const transactions = [
+    makeTx({ id: 'nov', date: '2026-11-20', status: 'pending', amount_cents: 23000 }),
+    makeTx({ id: 'dez', date: '2026-12-28', status: 'pending', amount_cents: 5000 }),
+    makeTx({ id: 'jan', date: '2027-01-10', status: 'pending', amount_cents: 99000 }),
+  ];
+  const metrics = calculateMonthlyMetrics({
+    yearMonth: '2026-12', initialBalanceCents: 100000, transactions, installments: [], invoices: [],
+    invoicePayments: [], referenceDateStr: '2026-12-15',
+  });
+  assert.equal(metrics.overdueExpenseCents, 23000);
+  assert.equal(metrics.pendingExpenseCents, 5000);
+  assert.equal(metrics.projectedBalanceCents, 72000);
+  assert.deepEqual(getOpenBills(transactions, '2026-12', '2026-12-15').map((t) => t.id), ['nov', 'dez']);
+});
+
+test('Recorrência respeita pausa, início, fim e frequência', () => {
+  const dates = (over: Partial<RecurringRule>, ym: string) =>
+    getExpectedOccurrences(makeRule(over), ym).map((o) => o.date);
+
+  assert.deepEqual(dates({}, '2026-12'), ['2026-12-10']);
+  assert.deepEqual(dates({}, '2026-10'), []);
+  assert.deepEqual(dates({ is_active: false }, '2026-12'), []);
+  assert.deepEqual(dates({ end_date: '2026-12-01' }, '2026-12'), []);
+  assert.deepEqual(dates({ day_of_month: 31 }, '2027-02'), ['2027-02-28']);
+  assert.deepEqual(dates({ frequency: 'yearly', start_date: '2026-01-01' }, '2026-12'), []);
+  assert.deepEqual(dates({ frequency: 'yearly', start_date: '2026-01-01' }, '2027-01'), ['2027-01-10']);
+  assert.deepEqual(
+    dates({ frequency: 'weekly', start_date: '2026-12-09' }, '2026-12'),
+    ['2026-12-09', '2026-12-16', '2026-12-23', '2026-12-30']
+  );
+});
+
+test('Confirmar várias recorrências salva todas e não duplica ao repetir', () => {
+  const rules = ['r1', 'r2', 'r3'].map((id) => makeRule({ id }));
+  const items = rules.map((r) => ({
+    occurrenceId: `${r.id}_2026-12`, ruleId: r.id, date: '2026-12-10', amountCents: r.amount_cents,
+  }));
+  const existing = makeTx({ id: 'antiga' });
+  const first = confirmOccurrences({ userId: 'u', items, rules, transactions: [existing], occurrences: [] });
+  assert.equal(first.transactions.length, 4);
+  assert.equal(first.occurrences.length, 3);
+  assert.ok(first.occurrences.every((o) => first.transactions.some((t) => t.id === o.transaction_id)));
+
+  const second = confirmOccurrences({ userId: 'u', items, rules, ...first });
+  assert.equal(second.transactions.length, 4);
+  assert.equal(second.occurrences.length, 3);
+});
+
+// Compra salva pela regra antiga: ciclo no mês do fechamento, sem olhar o vencimento
+const makePurchase = (id: string, purchase_date: string, installments_count = 1): CreditCardPurchase => ({
+  id, user_id: 'u', card_id: 'c', description: id, total_amount_cents: 10000, purchase_date,
+  category_id: 'cat-a', installments_count,
+});
+const makeOldInstallments = (p: CreditCardPurchase): Installment[] =>
+  makeInstallments({ purchaseId: p.id, purchaseDate: p.purchase_date, installmentsCount: p.installments_count })
+    .map((i) => {
+      const cycle = addMonthsToYearMonth(i.cycle_year_month, -1);
+      return { ...i, cycle_year_month: cycle, due_date: `${cycle}-05` };
+    });
+
+test('Ajuste de compras antigas avança parcelas e pagamentos sem mudar o saldo', () => {
+  const purchase = makePurchase('antiga', '2026-11-10', 3);
+  const installments = makeOldInstallments(purchase).map((i) => ({ ...i, is_liquidated: i.installment_number === 1 }));
+  const invoicePayments = [makePayment({ invoice_id: 'inv_c_2026-11', amount_cents: 3334 })];
+  const transactions = [
+    makeTx({
+      id: 'tx_pay', is_invoice_payment: true, origin_id: 'inv_c_2026-11', amount_cents: 3334,
+      description: 'Pagamento de Fatura (2026-11)',
+    }),
+    makeTx({ id: 'outra' }),
+  ];
+  const data = { creditCards: [makeCard()], purchases: [purchase], installments, invoicePayments };
+
+  const [plan] = planInvoiceCycleFix(data);
+  assert.equal(plan.isBlocked, false);
+  assert.deepEqual([plan.purchases[0].fromYearMonth, plan.purchases[0].toYearMonth], ['2026-11', '2026-12']);
+
+  const fixed = applyInvoiceCycleFix({ ...data, transactions, cardIds: ['c'] });
+  // Resultado idêntico ao da regra atual
+  assert.deepEqual(
+    fixed.installments.map((i) => [i.id, i.cycle_year_month, i.due_date]),
+    makeInstallments({ purchaseId: 'antiga', installmentsCount: 3 }).map((i) => [i.id, i.cycle_year_month, i.due_date])
+  );
+  assert.equal(fixed.installments[0].is_liquidated, true);
+
+  const statuses = deriveInvoices({ userId: 'u', creditCards: data.creditCards, ...fixed }).map((i) => i.status);
+  assert.deepEqual(statuses, ['paid', 'open', 'open']);
+
+  const balance = (txs: Transaction[], payments: InvoicePayment[]) =>
+    calculateCurrentBalance({ initialBalanceCents: 100000, transactions: txs, invoicePayments: payments });
+  assert.equal(balance(fixed.transactions, fixed.invoicePayments), balance(transactions, invoicePayments));
+  assert.equal(fixed.transactions[0].description, 'Pagamento de Fatura (2026-12)');
+  assert.deepEqual(fixed.transactions[1], transactions[1]);
+
+  // Rodar de novo não avança outra vez
+  assert.deepEqual(planInvoiceCycleFix({ ...data, ...fixed }), []);
+});
+
+test('Ajuste ignora compras corretas, cartões não escolhidos e datas que não seguem a regra antiga', () => {
+  const antiga = makePurchase('antiga', '2026-11-10');
+  const nova = makePurchase('nova', '2026-11-12');
+  const data = {
+    creditCards: [makeCard()], purchases: [antiga, nova], transactions: [], invoicePayments: [],
+    installments: [...makeOldInstallments(antiga), ...makeInstallments({ purchaseId: 'nova', purchaseDate: '2026-11-12' })],
+  };
+  assert.deepEqual(planInvoiceCycleFix(data)[0].purchases.map((p) => p.purchase.id), ['antiga']);
+  assert.deepEqual(applyInvoiceCycleFix({ ...data, cardIds: [] }).installments, data.installments);
+
+  // Vencimento do cartão mudou depois da compra
+  assert.deepEqual(planInvoiceCycleFix({ ...data, creditCards: [makeCard({ due_day: 7 })] }), []);
+  // Vencimento no mesmo mês do fechamento: a regra antiga estava certa
+  assert.deepEqual(planInvoiceCycleFix({ ...data, creditCards: [makeCard({ closing_day: 3, due_day: 5 })] }), []);
+});
+
+test('Ajuste não toca em cartão com pagamento em fatura que mistura compras antigas e novas', () => {
+  const antiga = makePurchase('antiga', '2026-12-10'); // regra antiga: 2026-12
+  const nova = makePurchase('nova', '2026-11-10'); // regra atual: 2026-12
+  const data = {
+    creditCards: [makeCard()], purchases: [antiga, nova], transactions: [],
+    invoicePayments: [makePayment({ invoice_id: 'inv_c_2026-12' })],
+    installments: [...makeOldInstallments(antiga), ...makeInstallments({ purchaseId: 'nova' })],
+  };
+  assert.equal(planInvoiceCycleFix(data)[0].isBlocked, true);
+  assert.deepEqual(applyInvoiceCycleFix({ ...data, cardIds: ['c'] }).installments, data.installments);
+});

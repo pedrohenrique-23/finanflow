@@ -27,25 +27,14 @@ export const DatabaseConfigPage: React.FC<DatabaseConfigPageProps> = ({ onBack }
   const [supabaseUrl, setSupabaseUrl] = useState(creds.url);
   const [supabaseAnonKey, setSupabaseAnonKey] = useState(creds.anonKey);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
 
   const [showSqlModal, setShowSqlModal] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
 
-  const handleSaveSupabaseConfig = async (e: React.FormEvent) => {
+  const handleSaveSupabaseConfig = (e: React.FormEvent) => {
     e.preventDefault();
-    setIsSaving(true);
-    setTestResult(null);
-    try {
-      const res = await saveSupabaseCredentials(supabaseUrl, supabaseAnonKey);
-      setTestResult({
-        success: res.syncedToServer || res.savedLocally,
-        message: res.message,
-      });
-    } finally {
-      setIsSaving(false);
-    }
+    setTestResult(saveSupabaseCredentials(supabaseUrl, supabaseAnonKey));
   };
 
   const handleTestConnection = async () => {
@@ -129,7 +118,7 @@ export const DatabaseConfigPage: React.FC<DatabaseConfigPageProps> = ({ onBack }
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--color-income)' }}>
               <CheckCircle2 size={16} />
               <span>
-                <strong>Supabase Configurado:</strong> As credenciais do projeto estão ativas e sincronizadas.
+                <strong>Supabase Configurado:</strong> As credenciais do projeto estão ativas neste navegador.
               </span>
             </div>
           ) : (
@@ -171,8 +160,8 @@ export const DatabaseConfigPage: React.FC<DatabaseConfigPageProps> = ({ onBack }
           </div>
 
           <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem', flexWrap: 'wrap' }}>
-            <button type="submit" className="btn btn-primary" disabled={isSaving}>
-              {isSaving ? 'Salvando...' : 'Salvar Credenciais'}
+            <button type="submit" className="btn btn-primary">
+              Salvar Credenciais
             </button>
             <button
               type="button"
